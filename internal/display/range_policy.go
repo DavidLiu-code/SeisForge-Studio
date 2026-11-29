@@ -37,6 +37,9 @@ func (m ColorMapping) EffectiveRangePolicy() RangePolicy {
 
 func (m *ColorMapping) SetRangePolicy(mode RangePolicy) {
 	m.RangePolicy = mode
+	if mode != ManualRange {
+		m.LockRange = false
+	}
 	if mode != LegacyRange {
 		// Old render paths can recognize automatic mappings until they migrate
 		// to EffectiveRangePolicy. Never infer percentile mode from this flag.
@@ -47,7 +50,21 @@ func (m *ColorMapping) SetRangePolicy(mode RangePolicy) {
 	}
 }
 
+// FreezeRange preserves the effective screen bounds verbatim, including
+// asymmetric limits. It does not freeze the LUT or legend presentation.
+func (m *ColorMapping) FreezeRange() error {
+	if !m.Range.Valid() {
+		return ErrMappingDataUnavailable
+	}
+	m.SetRangePolicy(ManualRange)
+	m.Symmetric, m.LockRange = false, true
+	return nil
+}
+
 func (m ColorMapping) ValidateRangePolicy() error {
+	if m.LockRange && (m.EffectiveRangePolicy() != ManualRange || m.Symmetric) {
+		return errors.New("锁定色标必须保留实际的固定端点")
+	}
 	switch m.EffectiveRangePolicy() {
 	case FullRange, ManualRange:
 		return nil

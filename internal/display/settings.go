@@ -262,6 +262,7 @@ type ColorMapping struct {
 	Range                            Range
 	Stops                            []GradientStop
 	Auto, Symmetric, Reverse, Hidden bool
+	LockRange                        bool `json:",omitempty"`
 	VisibilitySet                    bool `json:",omitempty"`
 	Title, Unit                      string
 	Step                             float64
@@ -394,6 +395,14 @@ type Distribution struct {
 	Samples []float64
 }
 
+// PeakMagnitude uses the exact finite extrema, not the histogram reservoir.
+func (d Distribution) PeakMagnitude() (float64, bool) {
+	if d.Count == 0 {
+		return 0, false
+	}
+	return math.Max(math.Abs(d.Range.Min), math.Abs(d.Range.Max)), true
+}
+
 func (d *Distribution) add(v float64) {
 	if !finite(v) {
 		return
@@ -438,10 +447,67 @@ func (d Distribution) Bins(r Range, n int) []int {
 type Stats struct {
 	Raw, Mapped  Distribution
 	MappedDomain bool
+	coverage     [2]exactCoverage
 }
 
-func (s *Stats) Add(v float64)       { s.Raw.add(v) }
-func (s *Stats) AddMapped(v float64) { s.MappedDomain = true; s.Mapped.add(v) }
+type exactCoverage struct {
+	rangeValue Range
+	count      uint64
+	low, high  uint64
+}
+
+func (e *exactCoverage) add(v float64) {
+	if !e.rangeValue.Valid() || !finite(v) {
+		return
+	}
+	e.count++
+	if v < e.rangeValue.Min {
+		e.low++
+	} else if v > e.rangeValue.Max {
+		e.high++
+	}
+}
+
+// StatsForMappingRange accumulates exact comparisons for the current color
+// bounds while still maintaining the bounded reservoir for new draft ranges.
+func StatsForMappingRange(bounds Range) Stats {
+	return Stats{coverage: [2]exactCoverage{{rangeValue: bounds}, {rangeValue: bounds}}}
+}
+
+func (s Stats) HasExactCoverageRequest(bounds Range) bool {
+	return bounds.Valid() && s.coverage[0].rangeValue == bounds
+}
+
+func (s Stats) ExactMappingCoverage(bounds Range) (RangeCoverage, bool) {
+	e := s.coverage[0]
+	if s.MappedDomain {
+		e = s.coverage[1]
+	}
+	if e.rangeValue == bounds && e.count > 0 {
+		total := float64(e.count)
+		return RangeCoverage{Valid: true, LowSaturation: 100 * float64(e.low) / total,
+			HighSaturation: 100 * float64(e.high) / total, Covered: 100 * float64(e.count-e.low-e.high) / total}, true
+	}
+	return RangeCoverage{}, false
+}
+
+func (s Stats) MappingCoverage(bounds Range) RangeCoverage {
+	if c, ok := s.ExactMappingCoverage(bounds); ok {
+		return c
+	}
+	return BuildRangeDistribution(s.Mapping()).Coverage(bounds)
+}
+
+func (s *Stats) Add(v float64) {
+	s.Raw.add(v)
+	s.coverage[0].add(v)
+}
+
+func (s *Stats) AddMapped(v float64) {
+	s.MappedDomain = true
+	s.Mapped.add(v)
+	s.coverage[1].add(v)
+}
 func (s Stats) Mapping() Distribution {
 	if s.MappedDomain {
 		return s.Mapped

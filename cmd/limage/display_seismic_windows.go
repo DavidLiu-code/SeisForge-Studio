@@ -204,7 +204,7 @@ func (r seismicRowsForStats) walk(ctx context.Context, f *segy.File, add func([]
 
 func (r seismicRowsForStats) reader(open func(string) (*segy.File, error)) func(context.Context) (display.Stats, error) {
 	return func(ctx context.Context) (display.Stats, error) {
-		var stats display.Stats
+		stats := displayNewSeismicStats(ctx)
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
@@ -740,6 +740,9 @@ func seismicCompareEffectiveAxes(panel int) (display.Axis, display.Axis) {
 
 func seismicApplyCompare(panel int, s display.Settings) error {
 	x, y := seismicCompareAxes(panel)
+	if profileCompareCompositeFrame() != nil {
+		x, y = seismicCompareAxes(0)
+	}
 	if err := seismicValidateView(s, x, y); err != nil {
 		return err
 	}
@@ -1047,6 +1050,11 @@ func seismicCompareApplyPanelStyle(src display.Settings, color bool, axis int) e
 
 func seismicRegisterCompare(r RECT, p comparePanel, panel int) comparePanel {
 	x, y := seismicCompareAxes(panel)
+	if profileCompareCompositeFrame() != nil {
+		// All alternate views are projected onto A's physical viewport.
+		// The selected layer still owns its independent color settings.
+		x, y = seismicCompareAxes(0)
+	}
 	key := seismicCompareKey(panel)
 	layout := seismicCompareLayout(panel, r)
 	c := seismicCompareDefaultColor(panel, p)
@@ -1281,7 +1289,7 @@ func seismicCompareStatsReader(panel int, p comparePanel) (func(context.Context)
 		row := snap.rows[panel]
 		normalized := agc && panel < 2
 		return func(ctx context.Context) (display.Stats, error) {
-			var st display.Stats
+			st := displayNewSeismicStats(ctx)
 			for _, t := range row.traces {
 				if err := ctx.Err(); err != nil {
 					return st, err
@@ -1323,7 +1331,7 @@ func seismicCompareStatsReader(panel int, p comparePanel) (func(context.Context)
 			bpath := compareBPath
 			offset, _ := generatedPoststackSourceStart(bpath)
 			return func(ctx context.Context) (display.Stats, error) {
-				var st display.Stats
+				st := displayNewSeismicStats(ctx)
 				a, err := openPoststackCompareSource(r.path)
 				if err != nil {
 					return st, err
@@ -1373,7 +1381,7 @@ func seismicTimeSliceStatsReader(panel int, d *compareTimeData) func(context.Con
 	// Published slices are immutable for a paint generation (see updateTimeSliceImages).
 	// Reading the slice avoids an extra disk pass across the complete volume.
 	return func(ctx context.Context) (display.Stats, error) {
-		var out display.Stats
+		out := displayNewSeismicStats(ctx)
 		g, values := ga, va
 		if panel == 1 {
 			g, values = gb, vb
@@ -1502,6 +1510,14 @@ func seismicAcrossFraction(coords []int32, v float64) (float64, bool) {
 func saveSeismicCompareBMP(path string) error {
 	if len(compareA.bgra) == 0 {
 		return fmt.Errorf("没有可导出的地震图像")
+	}
+	if profileCompareCompositeFrame() != nil {
+		w, h := clientSize(compareHwnd)
+		top := int(profileCompareLayouts()[0].Outer.Top)
+		return saveSeismicDisplayBMP(path, w, h-top, func(dc uintptr) {
+			profilePaintCompareComposite(dc, -top, false)
+			paintCompareCommittedAnnotationsOffset(dc, -top)
+		})
 	}
 	panels := comparePanelRectsAll()
 	if len(panels) == 0 {

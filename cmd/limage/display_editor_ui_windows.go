@@ -28,6 +28,8 @@ func displayEditorTabLabel(id int) string {
 		return "色标"
 	case deAxis:
 		return "坐标"
+	case deProfileSize:
+		return "显示大小"
 	case deRangePage:
 		return "范围"
 	case deGradientPage:
@@ -68,6 +70,11 @@ func displayEditorSyncTabs(w *displayEditor, e *displaySurfaceState) {
 	if e != nil && len(e.s.Axes) > 0 {
 		top = append(top, deAxis)
 	}
+	if profileEditorSupports(w) {
+		top = append(top, deProfileSize)
+	} else {
+		w.profileSize = false
+	}
 	active := deAxis
 	sub := []int{deRangePage, deTickPage, deAppearancePage}
 	if w.pageColor {
@@ -75,6 +82,10 @@ func displayEditorSyncTabs(w *displayEditor, e *displaySurfaceState) {
 		sub = []int{deRangePage, deGradientPage, deTickPage, deAppearancePage}
 	} else if displayEditorHasDistance(w, e) {
 		sub = append(sub, deDistancePage)
+	}
+	if w.profileSize {
+		displayEditorSyncTab(w.controls[deTopTabs], &w.topTabs, top, deProfileSize)
+		return
 	}
 	selected := deRangePage + w.section
 	if w.section == displayPageDistance {
@@ -112,7 +123,14 @@ func displayEditorTabNotify(w *displayEditor, lp uintptr) bool {
 	// Commit the in-window gesture draft while its original tab geometry is
 	// still in force. The subsequent tab action reuses that same draft.
 	displayEditorFinishGesture(w, false, true)
-	if n.HwndFrom == w.controls[deTopTabs] && (id == deColor) != w.pageColor {
+	if n.HwndFrom == w.controls[deTopTabs] && id == deProfileSize && !w.profileSize {
+		side := 1
+		if w.pageColor {
+			side = 0
+		}
+		w.tabSections[side] = w.section
+	}
+	if n.HwndFrom == w.controls[deTopTabs] && id != deProfileSize && !w.profileSize && (id == deColor) != w.pageColor {
 		current, next := 1, 0
 		if w.pageColor {
 			current, next = 0, 1
@@ -582,7 +600,7 @@ func displayEditorRangeHit(w *displayEditor, x, y int) (displayEditorRangeTarget
 	b := w.rangeBar
 	if w.pageColor {
 		b = w.gradient
-		if displayEditorColorRangeLocked(w) {
+		if displayEditorColorRangeLocked(w) || displayEditorProfileRangeLocked(w) {
 			return hit, false
 		}
 	}

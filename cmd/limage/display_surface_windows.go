@@ -173,6 +173,7 @@ func displayPersist(key string, s displaycore.Settings) {
 	// Keep style but never apply another file's absolute amplitude boundaries.
 	if p.Color != nil {
 		p.Color.Range = displaycore.Range{Min: -1, Max: 1}
+		p.Color.LockRange = false // absolute locks are live dataset/window state
 		displayForgetLegendVisibility(p.Color)
 	}
 	displayPrefs.Views[key] = p
@@ -311,6 +312,10 @@ func displayRegister(owner uintptr, key string, s displaySurface) {
 		}
 	} else if e.s.ColorDomain != s.ColorDomain && s.Color != nil && e.saved != nil && e.saved.Color != nil {
 		e.saved.Color.Range = s.Color.Range
+		e.saved.Color.LockRange = false
+		if e.s.ColorDomain == "agc-rms" || s.ColorDomain == "agc-rms" {
+			e.saved.Color.Title, e.saved.Color.Unit = s.Color.Title, s.Color.Unit
+		}
 		if w := o.editor; w != nil && w.key == key && w.pageColor {
 			w.invalid = true
 			setText(w.status, "着色值域已更新，请重新选择色标。")
@@ -471,15 +476,38 @@ func displayResolveMappingRange(owner uintptr, key string, m displaycore.ColorMa
 	return r, true, err
 }
 
+type displayCoverageRequestKey struct{}
+
+func displayNewSeismicStats(ctx context.Context) displaycore.Stats {
+	bounds, _ := ctx.Value(displayCoverageRequestKey{}).(displaycore.Range)
+	return displaycore.StatsForMappingRange(bounds)
+}
+
 func displayRequestStats(owner uintptr, key string, e *displaySurfaceState) {
-	if e.s.ReadStats == nil || e.pending || e.statsVersion == e.s.StatsVersion && e.seq != 0 {
+	if e.s.ReadStats == nil || e.pending {
+		return
+	}
+	var bounds displaycore.Range
+	if o := displayOwners[owner]; o != nil && o.editor != nil && o.editor.pageColor && o.editor.key == key && poststackSceneColor(owner, key) {
+		if current, _ := displayCommitted(owner, key); current.Color != nil {
+			bounds = current.Color.Range
+		}
+	}
+	sameWindow := e.statsVersion == e.s.StatsVersion && e.seq != 0
+	mapped := e.stats.Mapping()
+	exactEnough := !bounds.Valid() || e.stats.HasExactCoverageRequest(bounds) || mapped.Count == uint64(len(mapped.Samples))
+	if sameWindow && (exactEnough || e.statsError != "") {
 		return
 	}
 	displayEnsureWindows()
 	if displayAsyncWindow == 0 {
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	var input context.Context = context.Background()
+	if bounds.Valid() {
+		input = context.WithValue(input, displayCoverageRequestKey{}, bounds)
+	}
+	ctx, cancel := context.WithCancel(input)
 	e.seq++
 	e.cancel = cancel
 	e.pending = true
@@ -962,6 +990,8 @@ func displayBeginPaint(owner uintptr) {
 	}
 }
 func displayCloseOwner(owner uintptr) {
+	profileCloseViewport(owner)
+	profileCloseReview(owner)
 	if o := displayOwners[owner]; o != nil {
 		delete(displayOwners, owner)
 		for _, e := range o.surfaces {
@@ -1037,15 +1067,45 @@ func displaySurfaceClick(owner uintptr, x, y int, contextMenu bool) bool {
 		} else {
 			add(3, "隐藏色标")
 		}
+		if poststackSceneColor(owner, key) && (owner != compareHwnd || compareMode != 2) {
+			label := "锁定当前色标"
+			if s.Color != nil && s.Color.LockRange {
+				label = "当前色标已锁定"
+			}
+			add(4, label)
+		}
+	}
+	var profileActions map[int]func() error
+	if displayWithin(e.s.Plot, x, y) {
+		profileActions = profileWorkspaceMenu(owner, key, x, y, add)
 	}
 	p := POINT{X: int32(x), Y: int32(y)}
 	displayClientToScreen.Call(owner, uintptr(unsafe.Pointer(&p)))
 	command, _, _ := displayTrackPopup.Call(menu, 0x102, uintptr(p.X), uintptr(p.Y), 0, owner, 0)
+	if f := profileActions[int(command)]; f != nil {
+		if err := f(); err != nil {
+			profileStatus(owner, err.Error())
+		}
+		return true
+	}
 	switch command {
 	case 1, 2:
 		displayOpenEditor(owner, key, axis, command == 2)
 	case 3:
 		displaySetColorbarVisible(owner, key, e.s.Identity, !e.legendShown)
+	case 4:
+		panel := 0
+		if owner == compareHwnd {
+			for i := range 3 {
+				if key == seismicCompareKey(i) {
+					panel = i
+					break
+				}
+			}
+		}
+		if err := lockProfileColorScale(owner, panel); err != nil {
+			message(owner, "显示振幅", err.Error(), MB_OK|MB_ICONINFORMATION)
+		}
 	}
 	return true
 }
@@ -1285,7 +1345,7 @@ func displayColorMappingEqualExceptVisibility(x, y *displaycore.ColorMapping) bo
 }
 
 func displayColorToneEqual(x, y *displaycore.ColorMapping) bool {
-	if x.EffectiveRangePolicy() != y.EffectiveRangePolicy() || x.Range != y.Range || x.Reverse != y.Reverse ||
+	if x.EffectiveRangePolicy() != y.EffectiveRangePolicy() || x.Range != y.Range || x.Reverse != y.Reverse || x.LockRange != y.LockRange ||
 		x.Symmetric != y.Symmetric || !slices.Equal(x.Stops, y.Stops) {
 		return false
 	}

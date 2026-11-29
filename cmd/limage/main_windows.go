@@ -777,7 +777,8 @@ func updateMouseStatus(px, py int) {
 			_, y := seismicMainAxes()
 			timeLabel = seismicAxisTimeText(tm, displayAxisFor(hwnd, mainDisplayKey, y))
 		}
-		setText(statusLabel, fmt.Sprintf(" Trace %d   Sample %d   Time %s%s%s", tr, sm, timeLabel, displayDistanceStatus(hwnd, float64(tr)), mode))
+		amplitude := profileRawSampleStatus(sf, tr-1, sm, "原样值")
+		setText(statusLabel, fmt.Sprintf(" Trace %d   Sample %d   Time %s%s%s%s", tr, sm, timeLabel, displayDistanceStatus(hwnd, float64(tr)), amplitude, mode))
 	} else if statusBase != "" {
 		setText(statusLabel, statusBase)
 	}
@@ -1763,7 +1764,11 @@ func wndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case WM_SIZE:
 		displayNavigationCancel(h)
 		layoutMain()
+		profileSchedulePhysicalResize(h)
 		pInvalidateRect.Call(hwnd, 0, 1)
+		return 0
+	case profileResizeMessage:
+		profileApplyPhysicalResize(h, wParam)
 		return 0
 	case WM_PAINT:
 		paintMain()
@@ -2060,6 +2065,9 @@ func main() {
 		// not dialog resources. Intercept Enter/Esc here so the behavior matches
 		// the original VCL dialogs even while an EDIT control has keyboard focus.
 		if m.Message == WM_KEYDOWN {
+			if translateProfileCompareTabShortcut(m.Hwnd, m.WParam) {
+				continue
+			}
 			if translatePoststackToolEscape(m.Hwnd, compareHwnd, m.WParam) || translatePoststackToolEscape(m.Hwnd, hwnd, m.WParam) {
 				continue
 			}

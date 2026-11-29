@@ -285,7 +285,7 @@ func showCompareWindow() {
 	comparePaletteIndex = paletteIndex
 	compareCrosshairOn = true
 	compareCrosshairValid = false
-	compareTool = poststackToolZoom
+	compareTool = poststackToolIdle
 	compareAnnotations = nil
 	if sf != nil {
 		compareTraceStart, compareTraceEnd, compareTraceStep = traceStart, traceEnd, traceStep
@@ -322,7 +322,9 @@ func workspaceSyncAFromMain() {
 	if compareHwnd == 0 || sf == nil {
 		return
 	}
-	setPoststackCompareTool(poststackToolZoom)
+	profileNavigationReset()
+	profileCompareReset()
+	setPoststackCompareTool(poststackToolIdle)
 	cancelCadzowTask()
 	cancelPoststackCompareExport()
 	invalidatePoststackViewFilterB()
@@ -605,6 +607,7 @@ func layoutComparePathLabels() {
 	}
 	layoutCompareChromeNavigation(cw)
 	layoutCompareStatusProgress()
+	profileCompareLayoutControls()
 }
 
 func setPoststackCompareWorkspace(active bool) {
@@ -715,7 +718,7 @@ func layoutCompareStatusProgress() {
 	active := compareAPath != ""
 	progress := active && compareProgressVisible
 	showNotice := active && compareNoticeVisible && !progress
-	r := compareChromeStatusRects(cw, progress)
+	r := compareChromeStatusRects(cw-profileCompareControlReserve(cw), progress)
 	put := func(h uintptr, r RECT, visible bool) {
 		if h != 0 {
 			pMoveWindow.Call(h, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 1)
@@ -855,7 +858,7 @@ func createCompareUI() {
 	pSendMessageW.Call(cc.progress, PBM_SETRANGE, 0, uintptr(uint32(100)<<16))
 	cc.toolbar.addControlTip(compareHwnd, cc.prev, "上一剖面；Time Slice 中为上一样点")
 	cc.toolbar.addControlTip(compareHwnd, cc.next, "下一剖面；Time Slice 中为下一样点")
-	cc.toolbar.addControlTip(compareHwnd, cc.refresh, "复位当前视图范围；不改写道头字节设置")
+	cc.toolbar.addControlTip(compareHwnd, cc.refresh, "全图；右击：上一个视图、我的常用比例、拖动性能")
 	cc.toolbar.addControlTip(compareHwnd, cc.autoGeom, "定位 Inline / Crossline，或设置、预览和恢复 A / 独立 B 的道头映射")
 	cc.toolbar.addControlTip(compareHwnd, cc.close, "关闭地震浏览与对比窗口；不是结束标注")
 
@@ -945,6 +948,9 @@ func comparePanelRects() (RECT, RECT) {
 }
 
 func comparePanelRect(panel int) RECT {
+	if profileCompareCompositeFrame() != nil && panel >= 0 && panel < 3 {
+		return profileCompareLayouts()[panel].Plot
+	}
 	r := comparePanelRectsAll()
 	if panel < 0 || panel >= len(r) {
 		return RECT{}
@@ -1378,6 +1384,33 @@ func renderCompareLineBase() {
 				return
 			}
 			bOpts.SampleStart, bOpts.SampleEnd = first-offset, last-offset
+		} else {
+			originB, err := d.fb.TraceTimeOriginUS(tB[0])
+			if err != nil || compareA.sampleDtUS <= 0 || d.fb.Info.SampleIntervalUS <= 0 {
+				compareDeltaReason = "无法核实 B 的绝对采样时间"
+				if err != nil {
+					compareDeltaReason += "：" + err.Error()
+				}
+				setText(cc.status, compareDeltaReason+"；A 保持可浏览。")
+				refreshCompareNavigationFields()
+				invalidateCompareBase()
+				return
+			}
+			// Independent SEG-Y files can use different recording origins.
+			// Show B only within the real intersection with the requested A
+			// time window, never with A's array indexes interpreted as B's.
+			window := viewFilterRows{ns: d.fb.Info.SamplesPerTrace, dt: d.fb.Info.SampleIntervalUS, originUS: originB,
+				physicalTimeWindow: true,
+				requestFirstUS:     compareA.sampleOriginUS + int64(paSt.SampleStart)*int64(compareA.sampleDtUS),
+				requestLastUS:      compareA.sampleOriginUS + int64(paSt.SampleEnd)*int64(compareA.sampleDtUS)}
+			bOpts.SampleStart, bOpts.SampleEnd = viewFilterRowWindow(viewFilterKey{}, window)
+			if bOpts.SampleEnd < bOpts.SampleStart {
+				compareDeltaReason = "B 当前绝对时间窗没有对应样点"
+				setText(cc.status, compareDeltaReason+"；A 保持可浏览。")
+				refreshCompareNavigationFields()
+				invalidateCompareBase()
+				return
+			}
 		}
 		var pbPix []byte
 		var pbSt segy.RenderStats
@@ -1409,6 +1442,14 @@ func renderCompareLineBase() {
 			coords := poststackWaveCoordinates(tB, cB)
 			pick := poststackWaveSelectionForPanel(coords, waveA, actualA == actualB, poststackWaveWidthDIP(bDrawWidth, displayDPI(compareHwnd)), pbSt.SampleEnd-pbSt.SampleStart+1, poststackWaveDisplay)
 			compareB.wave = poststackBuildWaveFrame(tB, coords, pbSt.SampleStart, pbSt.SampleEnd, d.fb.Info.SamplesPerTrace, d.fb.Info.SampleIntervalUS, pick, d.fb.ReadTraceWindow)
+		}
+		if profileCompareParallelClockNeeded() && scheduleCurrentViewFilter() {
+			// The same bounded snapshot used by flip/wipe/blend generates
+			// shifted-origin residuals in true physical time.
+			seismicRefreshCompareColors()
+			refreshCompareNavigationFields()
+			invalidateCompareBase()
+			return
 		}
 		if compareShowDiff && len(rects) >= 3 {
 			if !compareDifferenceGeometryKnown(d) {
@@ -1529,6 +1570,7 @@ func startLoadComparePosition(pos int) {
 		return
 	}
 	wasFull := compareLineXMin == compareLineOriginXMin && compareLineXMax == compareLineOriginXMax
+	profileRememberView()
 	compareLineCoord = lines[pos]
 	if wasFull {
 		resetCompareLineBounds()
@@ -1603,7 +1645,9 @@ func applyComparePath(which int, p string) bool {
 	cancelCadzowTask()
 	invalidatePoststackViewFilterB()
 	if which == 0 {
-		setPoststackCompareTool(poststackToolZoom)
+		profileNavigationReset()
+		profileCompareReset()
+		setPoststackCompareTool(poststackToolIdle)
 		displayCloseDistance(compareHwnd)
 		cancelPoststackCompareExport()
 		compareAPath = p
@@ -2799,6 +2843,9 @@ func paintSeismicComparePanel(dc uintptr, r RECT, p comparePanel, panel int, reg
 }
 
 func compareWorldAtPixel(panel, px, py int) (float64, float64, bool) {
+	if profileCompareCompositeFrame() != nil {
+		return profileCompareWorldAtPixel(panel, px, py)
+	}
 	if panel < 0 || panel >= comparePanelCount() {
 		return 0, 0, false
 	}
@@ -3200,6 +3247,10 @@ func compareTraceSelectionAt(panel, x, y int) (traceAnalysisSelection, error) {
 	if !ok {
 		return traceAnalysisSelection{}, fmt.Errorf("请在地震图像范围内选择一道")
 	}
+	worldX, ok = profileCompareCoveredPoint(panel, worldX, worldY)
+	if !ok {
+		return traceAnalysisSelection{}, fmt.Errorf("该道和绝对时间没有所选剖面的有效样点")
+	}
 	if compareMode != 2 && !displayCompareDistancePixelAllowed(panel, worldX) {
 		return traceAnalysisSelection{}, fmt.Errorf("该距离位置没有有效地震道")
 	}
@@ -3210,6 +3261,9 @@ func compareTraceSelectionAt(panel, x, y int) (traceAnalysisSelection, error) {
 }
 
 func comparePixelAtWorld(panel int, x, y float64) (int, int, bool) {
+	if profileCompareCompositeFrame() != nil {
+		return profileComparePixelAtWorld(x, y)
+	}
 	r := compareZoomRectForPanel(panel)
 	rw, rh := rectWH(r)
 	if rw < 2 || rh < 2 {
@@ -3358,7 +3412,7 @@ func paintCompareCommittedAnnotationsOffset(hdc uintptr, dy int) {
 		if a.Mode != compareMode {
 			continue
 		}
-		for panel := 0; panel < comparePanelCount(); panel++ {
+		for _, panel := range profileCompareVisiblePanels() {
 			x0, y0, o0 := comparePixelAtWorld(panel, a.X0, a.Y0)
 			x1, y1, o1 := comparePixelAtWorld(panel, a.X1, a.Y1)
 			if o0 && o1 {
@@ -3393,6 +3447,14 @@ func paintCompareTransientOverlays(hdc uintptr) {
 	if compareZoomDragging {
 		x0, x1 := compareZoomX0, compareZoomX1
 		y0, y1 := compareZoomY0, compareZoomY1
+		if compareMode != 2 {
+			r := profileBoxRect(compareZoomPanel)
+			if profileZoomMode == profileZoomHorizontal {
+				y0, y1 = int(r.Top), int(r.Bottom)-1
+			} else if profileZoomMode == profileZoomVertical {
+				x0, x1 = int(r.Left), int(r.Right)-1
+			}
+		}
 		if x1 < x0 {
 			x0, x1 = x1, x0
 		}
@@ -3416,10 +3478,11 @@ func paintCompareTransientOverlays(hdc uintptr) {
 			drawCompareShape(hdc, kind, compareAnnotX0, compareAnnotY0, compareAnnotX1, compareAnnotY1, colors[kind%len(colors)])
 		}
 	}
+	profilePaintPinnedPoint(hdc)
 	if compareCrosshairOn && compareCrosshairValid {
 		pen, _, _ := pCreatePen.Call(PS_SOLID, 1, rgbRef(255, 210, 0))
 		old, _, _ := pSelectObject.Call(hdc, pen)
-		for panel := 0; panel < comparePanelCount(); panel++ {
+		for _, panel := range profileCompareVisiblePanels() {
 			if x, y, ok := comparePixelAtWorld(panel, compareCrosshairWorldX, compareCrosshairWorldY); ok {
 				r := compareZoomRectForPanel(panel)
 				drawLine(hdc, x, int(r.Top), x, int(r.Bottom)-1)
@@ -3438,13 +3501,7 @@ func updateCompareCrosshair(mx, my int) {
 		compareCrosshairValid = false
 		return
 	}
-	panel := -1
-	for i, r := range comparePanelRectsAll() {
-		if comparePointInRect(mx, my, r) {
-			panel = i
-			break
-		}
-	}
+	panel := profileComparePanelAtPixel(mx, my)
 	if panel < 0 {
 		compareCrosshairValid = false
 		return
@@ -3468,6 +3525,10 @@ func updateCompareCrosshair(mx, my int) {
 		return
 	}
 	compareLastHoverStatus = now
+	if pin := profilePinnedStatus(compareHwnd); compareMode != 2 && pin != "" {
+		setText(cc.coordinates, pin)
+		return
+	}
 	if compareMode != 2 {
 		tm := seismicCompareTimeMS(panel, wy)
 		timeLabel := seismicDefaultTimeText(tm)
@@ -3531,6 +3592,10 @@ func drawCompareStaticScene(hdc uintptr) {
 	pSetTextColor.Call(hdc, rgbRef(0, 0, 0))
 	if compareAPath == "" {
 		drawStartCenter(hdc)
+		return
+	}
+	if profilePaintCompareComposite(hdc, 0, true) {
+		paintCompareCommittedAnnotations(hdc)
 		return
 	}
 	panels := comparePanelRectsAll()
@@ -3666,7 +3731,7 @@ func invalidateCompareCrosshairAt(x, y float64) {
 		return
 	}
 	const pad = 2
-	for panel := 0; panel < comparePanelCount(); panel++ {
+	for _, panel := range profileCompareVisiblePanels() {
 		px, py, ok := comparePixelAtWorld(panel, x, y)
 		if !ok {
 			continue
@@ -3701,7 +3766,9 @@ func paintCompare() {
 				// RcPaint is a bounding box of several crosshair strips only those
 				// strips are actually copied. No seismic raster is regenerated here.
 				pBitBlt.Call(hdc, uintptr(pr.Left), uintptr(pr.Top), uintptr(w), uintptr(h), compareBaseDC, uintptr(pr.Left), uintptr(pr.Top), SRCCOPY)
-				paintCompareTransientOverlays(hdc)
+				if !profilePaintPanPreview(hdc) {
+					paintCompareTransientOverlays(hdc)
+				}
 			}
 		} else {
 			drawCompareStaticScene(hdc)
@@ -3710,6 +3777,7 @@ func paintCompare() {
 		displayPaintAxisNavigation(hdc, compareHwnd)
 	}
 	pEndPaint.Call(compareHwnd, uintptr(unsafe.Pointer(&ps)))
+	profileNotePanRendered()
 	updateCompareDisplayNotice()
 }
 
@@ -3718,6 +3786,9 @@ func comparePointInRect(x, y int, r RECT) bool {
 }
 
 func compareZoomRectForPanel(panel int) RECT {
+	if profileCompareCompositeFrame() != nil && panel >= 0 && panel < 3 {
+		return profileCompareLayouts()[panel].Plot
+	}
 	return seismicCompareRasterRect(panel, comparePanelRect(panel))
 }
 
@@ -3780,14 +3851,18 @@ func toggleCompareZoomSnapshot() {
 
 func applyCompareZoom(panel int, x0, y0, x1, y1 int) {
 	before, haveBefore := currentCompareViewSnapshot()
-	r := compareZoomRectForPanel(panel)
+	r := profileBoxRect(panel)
 	if x1 < x0 {
 		x0, x1 = x1, x0
 	}
 	if y1 < y0 {
 		y0, y1 = y1, y0
 	}
-	if x1-x0 < 4 || y1-y0 < 4 {
+	axes := profileZoomMode
+	if compareMode == 2 {
+		axes = profileZoomBoth
+	}
+	if (axes != profileZoomVertical && x1-x0 < 4) || (axes != profileZoomHorizontal && y1-y0 < 4) {
 		return
 	}
 	x0 = clampInt(x0, int(r.Left), int(r.Right)-1)
@@ -3802,7 +3877,7 @@ func applyCompareZoom(panel int, x0, y0, x1, y1 int) {
 	fx1 := float64(x1-int(r.Left)) / float64(rw-1)
 	fy0 := float64(y0-int(r.Top)) / float64(rh-1)
 	fy1 := float64(y1-int(r.Top)) / float64(rh-1)
-	rx, ry := seismicCompareReverse(panel)
+	rx, ry := profileGestureReverse(panel)
 	if rx {
 		fx0, fx1 = 1-fx1, 1-fx0
 	}
@@ -3810,32 +3885,11 @@ func applyCompareZoom(panel int, x0, y0, x1, y1 int) {
 		fy0, fy1 = 1-fy1, 1-fy0
 	}
 	if compareMode != 2 {
-		oldX0, oldX1 := compareLineXMin, compareLineXMax
-		oldS0, oldS1 := compareSampleStart, compareSampleEnd
-		fromX, toX := viewFilterPanelRange(panel)
-		fromS, toS := seismicPanelTimeWindow(panel)
-		compareLineXMin = fromX + fx0*(toX-fromX)
-		compareLineXMax = fromX + fx1*(toX-fromX)
-		if p := seismicComparePanel(panel); p != nil && len(p.coords) > 0 {
-			compareLineXMin, compareLineXMax = seismicAcrossAt(p.coords, fx0), seismicAcrossAt(p.coords, fx1)
-		}
-		if a, ok := displayCompareNativeAtFraction(panel, fx0); ok {
-			if b, ok := displayCompareNativeAtFraction(panel, fx1); ok {
-				compareLineXMin, compareLineXMax = a, b
-			}
-		}
-		span := float64(maxInt(toS-fromS, 0))
-		compareSampleStart = int(math.Floor(seismicPanelCanonicalSample(panel, float64(fromS)+fy0*span)))
-		compareSampleEnd = int(math.Ceil(seismicPanelCanonicalSample(panel, float64(fromS)+fy1*span)))
-		if compareLineXMax <= compareLineXMin || compareSampleEnd <= compareSampleStart {
-			compareLineXMin, compareLineXMax = oldX0, oldX1
-			compareSampleStart, compareSampleEnd = oldS0, oldS1
-			return
-		}
-		renderCompareLine()
-		if haveBefore {
-			if after, ok := currentCompareViewSnapshot(); ok {
-				compareZoomBefore, compareZoomAfter = before, after
+		if p, ok := profileReadProjection(); ok {
+			next := profileBoxSnapshot(p, axes, fx0, fx1, fy0, fy1)
+			if next != p.view.window && applyCompareViewSnapshot(next) {
+				profileHistory.push(p.view)
+				compareZoomBefore, compareZoomAfter = before, next
 				compareZoomToggleValid, compareZoomAtAfter = true, true
 			}
 		}
@@ -3874,63 +3928,23 @@ func applyCompareZoom(panel int, x0, y0, x1, y1 int) {
 // Right drag commits one data-coordinate pan on mouse-up. The filter is never
 // scheduled from mouse motion, and the legacy time-slice pan is not changed.
 func applyCompareSectionPan(panel, dx, dy int) {
-	if compareTD == nil || compareTD.fa == nil || compareTD.ga == nil || compareMode == 2 || (absInt(dx) < 4 && absInt(dy) < 4) {
+	p, ok := profileReadProjection()
+	plot := comparePanelRect(panel)
+	w, h := rectWH(plot)
+	if !ok || w < 2 || h < 2 || (absInt(dx) < 4 && absInt(dy) < 4) {
 		return
 	}
-	rx, ry := seismicCompareReverse(panel)
+	rx, ry := profileGestureReverse(panel)
 	if rx {
 		dx = -dx
 	}
 	if ry {
 		dy = -dy
 	}
-	tr, co, _, err := compareTD.ga.LineTraceNumbers(compareMode, compareLineCoord)
-	if err != nil {
-		return
+	x, y := profilePanRanges(p, float64(dx)/float64(w-1), float64(dy)/float64(h-1))
+	if next := p.changed(x, y); next != p.view.window && applyCompareViewSnapshot(next) {
+		profileHistory.push(p.view)
 	}
-	first, last, step := compareTraceRangeForGeometry(compareTD.fa)
-	if last < first {
-		return
-	}
-	_, co = filterPhysicalTraceRange(tr, co, first, last, step)
-	if len(co) == 0 {
-		return
-	}
-	boundX0, boundX1 := float64(co[0]), float64(co[len(co)-1])
-	x0, x1 := viewFilterPanelRange(panel)
-	s0, s1 := seismicPanelTimeWindow(panel)
-	s0, s1 = int(math.Floor(seismicPanelCanonicalSample(panel, float64(s0)))), int(math.Ceil(seismicPanelCanonicalSample(panel, float64(s1))))
-	w, h := rectWH(compareZoomRectForPanel(panel))
-	if w < 2 || h < 2 {
-		return
-	}
-	distanceBounds := displayCompareDistanceNativeBounds(0)
-	distanceWidth, _ := rectWH(comparePanelRect(panel))
-	if a, b, moved := displayCompareDistancePan(distanceBounds.Min, distanceBounds.Max, boundX0, boundX1, dx, distanceWidth); moved {
-		x0, x1 = a, b
-	} else if span := x1 - x0; span > 0 && span <= boundX1-boundX0 {
-		x0 = clampFloat(x0-float64(dx)*span/float64(w-1), boundX0, boundX1-span)
-		x1 = x0 + span
-	} else {
-		x0, x1 = compareLineXMin, compareLineXMax
-	}
-	boundS0 := maxInt(0, compareOriginSampleStart)
-	boundS1 := compareOriginSampleEnd
-	if boundS1 < 0 || boundS1 >= compareTD.fa.Info.SamplesPerTrace {
-		boundS1 = compareTD.fa.Info.SamplesPerTrace - 1
-	}
-	if span := s1 - s0; span > 0 && span <= boundS1-boundS0 {
-		s0 = clampInt(s0-int(math.Round(float64(dy)*float64(span)/float64(h-1))), boundS0, boundS1-span)
-		s1 = s0 + span
-	} else {
-		s0, s1 = compareSampleStart, compareSampleEnd
-	}
-	if x0 == compareLineXMin && x1 == compareLineXMax && s0 == compareSampleStart && s1 == compareSampleEnd {
-		return
-	}
-	compareLineXMin, compareLineXMax, compareSampleStart, compareSampleEnd = x0, x1, s0, s1
-	compareCrosshairValid, compareZoomToggleValid = false, false
-	renderCompareLine()
 }
 
 func pSendMessageWCheck(h uintptr) bool {
@@ -3941,7 +3955,17 @@ func pSendMessageWCheck(h uintptr) bool {
 func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case 0x007b: // WM_CONTEXTMENU: copy full A/B path from the toolbar.
+		if showProfileNavigationMenu(h, wParam, lParam) {
+			return 0
+		}
 		if showPoststackPathMenu(h, wParam, lParam) {
+			return 0
+		}
+		if showProfileCompareCompositeMenu(h, wParam, lParam) {
+			return 0
+		}
+	case WM_NOTIFY:
+		if profileCompareTabNotify(lParam) {
 			return 0
 		}
 	case WM_DROPFILES:
@@ -4069,6 +4093,7 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 						renderCompareLine()
 					}
 				}
+				profileCompareLayoutControls()
 				invalidateCompareBase()
 			}
 		case IDCMP_PREV:
@@ -4113,6 +4138,7 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 					}
 				}
 			} else {
+				profileRememberView()
 				compareSampleStart, compareSampleEnd = compareOriginSampleStart, compareOriginSampleEnd
 				resetCompareLineBounds()
 				configureCompareModeSlider()
@@ -4170,8 +4196,16 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case WM_KEYDOWN:
+		if profileCompareCompositeShortcut(h, wParam) {
+			return 0
+		}
 		if wParam == VK_ESCAPE && displayNavigationCancel(h) {
 			return 0
+		}
+		if wParam == VK_ESCAPE {
+			if profileCompareCompositeCancel(h) || profileCancelPan(true) {
+				return 0
+			}
 		}
 		if wParam == VK_ESCAPE && (compareTool != poststackToolIdle || compareFilterPanDragging) {
 			setPoststackCompareTool(poststackToolIdle)
@@ -4190,17 +4224,10 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 		}
 		if len(compareA.bgra) > 0 {
-			mx, my := mousePoint(lParam)
-			panel := -1
-			for i, r := range comparePanelRectsAll() {
-				if i >= comparePanelCount() {
-					break
-				}
-				if comparePointInRect(mx, my, r) {
-					panel = i
-					break
-				}
+			if wParam&4 == 0 && profileCompareCompositePointer(h, msg, mx, my) {
+				return 0
 			}
+			panel := profileComparePanelAtPixel(mx, my)
 			if panel >= 0 {
 				numericalExportActivePanel = panel
 				pSetFocus.Call(h)
@@ -4212,12 +4239,13 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 					compareAnnotDragging = true
 					compareAnnotPanel = panel
 					compareAnnotX0, compareAnnotY0, compareAnnotX1, compareAnnotY1 = mx, my, mx, my
-				} else if compareTool == poststackToolZoom {
+				} else if compareTool == poststackToolZoom || (compareMode != 2 && compareTool == poststackToolIdle && wParam&4 != 0) {
 					compareZoomDragging = true
 					compareZoomPanel = panel
 					compareZoomX0, compareZoomY0, compareZoomX1, compareZoomY1 = mx, my, mx, my
 				} else {
-					return 0 // Navigation mode: click to focus; do not latch a hidden drag tool.
+					profileBeginPan(h, panel, mx, my)
+					return 0
 				}
 				pSetCapture.Call(h)
 				return 0
@@ -4225,6 +4253,9 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 	case WM_LBUTTONDBLCLK:
 		mx, my := mousePoint(lParam)
+		if profilePanSuppressDoubleClick(h, mx, my) {
+			return 0
+		}
 		if displayNavigationDoubleClick(h, mx, my) {
 			return 0
 		}
@@ -4234,26 +4265,23 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		if compareTool == poststackToolTrace || poststackAnnotationKind(compareTool) >= 0 {
 			return 0
 		}
-		for i, r := range comparePanelRectsAll() {
-			if i >= comparePanelCount() {
-				break
-			}
-			if comparePointInRect(mx, my, r) {
-				toggleCompareZoomSnapshot()
-				return 0
-			}
+		if profileComparePanelAtPixel(mx, my) >= 0 {
+			toggleCompareZoomSnapshot()
+			return 0
+		}
+	case WM_MOUSEWHEEL:
+		if profileWheelZoom(h, wParam, lParam) {
+			return 0
 		}
 	case WM_RBUTTONDOWN:
 		if viewFilterWanted() != nil && compareMode != 2 && len(compareA.bgra) > 0 {
 			x, y := mousePoint(lParam)
-			for panel := 0; panel < comparePanelCount(); panel++ {
-				if comparePointInRect(x, y, compareZoomRectForPanel(panel)) {
-					compareFilterPanDragging = true
-					compareFilterPanPanel, compareFilterPanX, compareFilterPanY = panel, x, y
-					pSetCapture.Call(h)
-					setPoststackCompareToolCursor(h)
-					return 0
-				}
+			if panel := profileComparePanelAtPixel(x, y); panel >= 0 {
+				compareFilterPanDragging = true
+				compareFilterPanPanel, compareFilterPanX, compareFilterPanY = panel, x, y
+				pSetCapture.Call(h)
+				setPoststackCompareToolCursor(h)
+				return 0
 			}
 		}
 	case WM_RBUTTONUP:
@@ -4277,17 +4305,26 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 	case 0x0215: // WM_CAPTURECHANGED
 		displayNavigationCancel(h)
+		profileCancelPan(false)
+		profileCompareCompositeCancel(h)
 		cancelPoststackCompareToolDrag(false)
 	case 0x001F: // WM_CANCELMODE
 		displayNavigationCancel(h)
+		profileCancelPan(true)
+		profileCompareCompositeCancel(h)
 		cancelPoststackCompareToolDrag(true)
 	case 0x0006: // WM_ACTIVATE
 		if uint16(wParam) == 0 {
 			displayNavigationCancel(h)
+			profileCancelPan(true)
+			profileCompareCompositeCancel(h)
 			cancelPoststackCompareToolDrag(true)
 		}
 	case WM_MOUSEMOVE:
 		mx, my := mousePoint(lParam)
+		if profileCompareCompositePointer(h, msg, mx, my) || profileMovePan(mx, my) {
+			return 0
+		}
 		if displayNavigationMove(h, mx, my) || (!compareZoomDragging && !compareAnnotDragging && !compareFilterPanDragging && displayNavigationHover(h, mx, my)) {
 			if compareCrosshairValid {
 				compareCrosshairValid = false
@@ -4312,7 +4349,7 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 		if compareZoomDragging {
-			r := compareZoomRectForPanel(compareZoomPanel)
+			r := profileBoxRect(compareZoomPanel)
 			compareZoomX1 = clampInt(mx, int(r.Left), int(r.Right)-1)
 			compareZoomY1 = clampInt(my, int(r.Top), int(r.Bottom)-1)
 			invalidateCompareOverlayAll()
@@ -4324,6 +4361,9 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case WM_LBUTTONUP:
 		mx, my := mousePoint(lParam)
 		if displayNavigationEnd(h, mx, my) {
+			return 0
+		}
+		if profileCompareCompositePointer(h, msg, mx, my) || profileEndPan(mx, my) {
 			return 0
 		}
 		if compareAPath == "" && startHomePressed >= 0 {
@@ -4346,7 +4386,7 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		if compareZoomDragging {
 			mx, my := mousePoint(lParam)
-			r := compareZoomRectForPanel(compareZoomPanel)
+			r := profileBoxRect(compareZoomPanel)
 			compareZoomX1 = clampInt(mx, int(r.Left), int(r.Right)-1)
 			compareZoomY1 = clampInt(my, int(r.Top), int(r.Bottom)-1)
 			compareZoomDragging = false
@@ -4357,6 +4397,9 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 	case WM_HSCROLL:
+		if profileCompareOpacityScroll(lParam) {
+			return 0
+		}
 		if compareTD != nil && lParam == cc.slider {
 			pos, _, _ := pSendMessageW.Call(cc.slider, TBM_GETPOS, 0, 0)
 			startLoadComparePosition(int(int32(pos)))
@@ -4396,6 +4439,9 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case displayDistanceReadyMessage:
 		displayDistanceReady(h)
 		return 0
+	case profileResizeMessage:
+		profileApplyPhysicalResize(h, wParam)
+		return 0
 	case 0x0113: // WM_TIMER
 		if wParam == viewFilterTimer {
 			runScheduledViewFilter()
@@ -4414,6 +4460,8 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case WM_SIZE:
 		displayNavigationCancel(h)
+		profileCancelPan(true)
+		profileSchedulePhysicalResize(h)
 		cancelPoststackCompareExport()
 		if poststackInputViewChanged() {
 			cancelCadzowTask()
@@ -4426,8 +4474,20 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		destroyCompareBaseCache()
 		invalidateCompareBase()
 		return 0
+	case 0x02E0: // WM_DPICHANGED (suggested outer rectangle in physical pixels).
+		if lParam != 0 {
+			r := (*RECT)(unsafe.Pointer(lParam))
+			pSetWindowPos.Call(h, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), SWP_NOZORDER|SWP_NOACTIVATE)
+		}
+		profileSchedulePhysicalResize(h)
+		destroyCompareBaseCache()
+		invalidateCompareBase()
+		return 0
 	case WM_SETCURSOR:
 		if uint16(lParam) == 1 && wParam == h && displayNavigationCursor(h) {
+			return 1
+		}
+		if uint16(lParam) == 1 && wParam == h && profileDragging == nil && profileCompareWipeCursor(h) {
 			return 1
 		}
 		if atomic.LoadInt32(&compareBusyCount) > 0 {
@@ -4458,10 +4518,12 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		pDestroyWindow.Call(h)
 		return 0
 	case WM_DESTROY:
+		profileCompareClose()
 		closeNumericalCompareExport()
 		closeCompareGeometryDialog()
 		closeCompareDataInfo()
 		displayNavigationClose(h)
+		profileNavigationReset()
 		displayCloseDistance(h)
 		displayCloseOwner(h)
 		compareFilterPanDragging = false

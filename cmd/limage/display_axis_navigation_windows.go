@@ -245,6 +245,7 @@ func displayNavigationEnd(owner uintptr, x, y int) bool {
 	}
 	// Direct navigation is not a settings Apply: do not persist a data-bound
 	// viewport or overwrite an independently edited dialog draft.
+	before, remember := profileCurrentView()
 	if err := e.s.Apply(s); err != nil {
 		text := "坐标平移未应用：" + err.Error()
 		if owner == compareHwnd {
@@ -253,6 +254,9 @@ func displayNavigationEnd(owner uintptr, x, y int) bool {
 			setText(statusLabel, text)
 		}
 	} else {
+		if owner == compareHwnd && remember {
+			profileHistory.push(before)
+		}
 		displayRefreshEditorLive(owner)
 	}
 	displayNavigationRepaint(owner)

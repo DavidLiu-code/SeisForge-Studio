@@ -209,6 +209,12 @@ func displayEditorTypedBounds(w *displayEditor, axis *displaycore.Axis) (display
 	r := displaycore.Range{Min: out[0], Max: out[1]}
 	dirty := b.forced || edited[0] || edited[1]
 	if axis == nil && displayChecked(w.controls[deSym]) {
+		if w.pageColor && displaySelection(w.controls[deRangePolicy]) == displayProfileSymmetricChoice {
+			if out[1] <= 0 {
+				return displaycore.Range{}, dirty, fmt.Errorf("半幅 M 必须是有限正数")
+			}
+			return displaycore.Range{Min: -out[1], Max: out[1]}, dirty, nil
+		}
 		if edited[0] || edited[1] {
 			n := min(max(0, b.last), 1)
 			if !edited[n] {
@@ -257,10 +263,36 @@ func displayEditorSetPolicy(w *displayEditor, policy displaycore.RangePolicy) {
 	displayCheck(w.controls[deAuto], n != 2)
 }
 
+const (
+	displayProfileSymmetricChoice = 3
+	displayProfileLockedChoice    = 4
+)
+
+func displayEditorProfileRangeLocked(w *displayEditor) bool {
+	return w.pageColor && poststackSceneColor(w.owner, w.key) &&
+		displaySelection(w.controls[deRangePolicy]) == displayProfileLockedChoice
+}
+
+func displayEditorLoadRangePolicy(w *displayEditor, m displaycore.ColorMapping) {
+	displayEditorSetPolicy(w, m.EffectiveRangePolicy())
+	if poststackSceneColor(w.owner, w.key) && m.EffectiveRangePolicy() == displaycore.ManualRange {
+		switch {
+		case m.LockRange:
+			pSendMessageW.Call(w.controls[deRangePolicy], CB_SETCURSEL, displayProfileLockedChoice, 0)
+		case m.Symmetric:
+			pSendMessageW.Call(w.controls[deRangePolicy], CB_SETCURSEL, displayProfileSymmetricChoice, 0)
+		}
+	}
+}
+
 func displayEditorReadPolicy(w *displayEditor, m *displaycore.ColorMapping) error {
 	policy := displayEditorRangePolicy(w)
 	if policy != m.EffectiveRangePolicy() {
 		m.SetRangePolicy(policy)
+	}
+	m.LockRange = displayEditorProfileRangeLocked(w)
+	if m.LockRange {
+		m.Symmetric = false
 	}
 	if policy == displaycore.PercentileRange {
 		lo, a := displayParseNumber(getText(w.controls[dePercentLow]), false)
@@ -293,7 +325,7 @@ func displayEditorSetPercentileFields(w *displayEditor, m displaycore.ColorMappi
 
 func displayEditorSetRangeDraft(w *displayEditor, r displaycore.Range, drag displaycore.RangeDragMode) {
 	if w.pageColor {
-		if displayEditorColorFollowsA(w, displayEditorSurface(w)) {
+		if displayEditorColorFollowsA(w, displayEditorSurface(w)) || displayEditorProfileRangeLocked(w) {
 			return
 		}
 		if displayChecked(w.controls[deSym]) {
@@ -309,7 +341,9 @@ func displayEditorSetRangeDraft(w *displayEditor, r displaycore.Range, drag disp
 		if !r.Valid() {
 			return
 		}
-		displayEditorSetPolicy(w, displaycore.ManualRange)
+		if displaySelection(w.controls[deRangePolicy]) != displayProfileSymmetricChoice {
+			displayEditorSetPolicy(w, displaycore.ManualRange)
+		}
 	}
 	if r.Valid() {
 		displayEditorShowBounds(w, r, true)
@@ -503,7 +537,7 @@ func displayEditorRefreshRangeStatus(w *displayEditor) {
 		displayEditorSyncRangeFields(w, state)
 	}
 	for _, id := range []int{dePositionLow, dePositionHigh, deApplyPosition} {
-		displayEnable(w.controls[id], referenceOK && !state.Following && (w.pageColor || !w.unit.StyleOnly))
+		displayEnable(w.controls[id], referenceOK && !state.Following && !displayEditorProfileRangeLocked(w) && (w.pageColor || !w.unit.StyleOnly))
 	}
 	w.statsWaiting = false
 	status := ""
@@ -520,7 +554,7 @@ func displayEditorRefreshRangeStatus(w *displayEditor) {
 		} else {
 			prefix := "已应用范围："
 			if r.Range != state.Applied.Range || m.EffectiveRangePolicy() != state.Applied.EffectiveRangePolicy() ||
-				m.Symmetric != state.Applied.Symmetric ||
+				m.Symmetric != state.Applied.Symmetric || m.LockRange != state.Applied.LockRange ||
 				m.EffectiveRangePolicy() == displaycore.PercentileRange && (m.LowPercentile != state.Applied.LowPercentile || m.HighPercentile != state.Applied.HighPercentile) {
 				prefix = "草稿范围："
 			}
@@ -531,11 +565,26 @@ func displayEditorRefreshRangeStatus(w *displayEditor) {
 			if m.Symmetric {
 				status += " · 零对称"
 			}
+			if m.LockRange {
+				status += " · 已锁定策略"
+			}
+			// Linked tones can use a joint distribution to determine limits.
+			// The saturation report always describes the selected panel.
+			if e := displayEditorSurface(w); e != nil {
+				if c, ok := e.stats.ExactMappingCoverage(r.Range); ok && !e.pending && e.statsVersion == e.s.StatsVersion {
+					r.Coverage = c
+				} else if panel, ready, err := displayMappingDistribution(w.owner, w.key, false); ready && err == nil {
+					r.Coverage = panel.Coverage(r.Range)
+				} else {
+					r.Coverage = displaycore.RangeCoverage{}
+					state.CoveragePending = !ready && err == nil
+				}
+			}
 			if r.Coverage.Valid {
-				if r.Coverage.Estimated || r.Estimated {
+				if r.Coverage.Estimated {
 					status += " · 抽样估算"
 				}
-				status += fmt.Sprintf("\r\n低端 %.2g%%  高端 %.2g%%  覆盖 %.4g%%", r.Coverage.LowSaturation, r.Coverage.HighSaturation, r.Coverage.Covered)
+				status += fmt.Sprintf("\r\n低于下限 %.4g%%  ·  高于上限 %.4g%%  ·  覆盖 %.4g%%", r.Coverage.LowSaturation, r.Coverage.HighSaturation, r.Coverage.Covered)
 			} else if state.CoveragePending {
 				status += "\r\n正在统计覆盖率…"
 			}

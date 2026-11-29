@@ -1200,6 +1200,9 @@ func displayTranslateLayout(p displayPlotLayout, plot RECT) displayPlotLayout {
 }
 
 func seismicCompareLayout(panel int, r RECT) displayPlotLayout {
+	if profileCompareCompositeFrame() != nil && panel >= 0 && panel < 3 {
+		return displayTranslateLayout(profileCompareLayouts()[panel], r)
+	}
 	plans := seismicCompareLayouts()
 	if panel < 0 || panel >= len(plans) {
 		return displayPlotLayout{Plot: r}

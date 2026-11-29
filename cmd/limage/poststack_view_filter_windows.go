@@ -45,6 +45,7 @@ type viewFilterStyle struct {
 	agc, limits        bool
 	wave               poststackWaveStyle
 	waveDPI            int
+	profileSameSpot    bool
 }
 
 type viewFilterTone struct {
@@ -106,6 +107,8 @@ type viewFilterSnapshot struct {
 	deltaReason    string
 	unequalContext bool
 	baseTone       viewFilterTone // shared A/B display range, independent of filter targets
+	profileReady   bool
+	profileReason  string
 }
 
 type viewFilterRequest struct {
@@ -170,7 +173,8 @@ func viewFilterCurrentKey() viewFilterKey {
 
 func viewFilterCurrentStyle() viewFilterStyle {
 	s := viewFilterStyle{mode: renderDisplayMode, wave: poststackWaveDisplay.rowsKey(), gain: math.Float64bits(compareMappingGain()), clip: math.Float64bits(clipPercent),
-		lo: math.Float64bits(limitMin), hi: math.Float64bits(limitMax), agc: agc, limits: useLimits}
+		lo: math.Float64bits(limitMin), hi: math.Float64bits(limitMax), agc: agc, limits: useLimits,
+		profileSameSpot: profileCompareSameSpotRequested() || profileCompareParallelClockNeeded()}
 	if s.wave.active() {
 		s.waveDPI = displayDPI(compareHwnd)
 	}
@@ -181,6 +185,11 @@ func viewFilterCurrentStyle() viewFilterStyle {
 		w, h := rectWH(r)
 		s.clientSize[i] = [2]int{w, h}
 		s.size[i] = [2]int{clampInt(w, 2, 1000), clampInt(h, 2, 1000)}
+	}
+	// Keep native side-by-side rasters as a live fallback. The raw same-position
+	// scene can draw C even when the side-by-side A−B toggle is currently off.
+	if s.profileSameSpot && s.size[2][0] < 2 {
+		s.size[2], s.clientSize[2] = s.size[0], s.clientSize[0]
 	}
 	return s
 }
@@ -395,6 +404,20 @@ func computeViewFilterSnapshotWithCache(ctx context.Context, r viewFilterRequest
 		}
 	}
 	s.first, s.last = s.rows[0].first, s.rows[0].last
+	if r.style.profileSameSpot {
+		s.profileReason = r.deltaReason
+		switch {
+		case files[0] == nil || files[1] == nil:
+			if s.profileReason == "" {
+				s.profileReason = "当前窗没有可配准的 B 样点"
+			}
+		case s.profileReason == "" && (len(r.pairedA) == 0 || len(r.pairedA) != len(r.pairedB)):
+			s.profileReason = "当前窗没有可唯一配准的 A/B 道"
+		case s.profileReason == "":
+			s.profileReason = profileValidateSnapshotClocks(ctx, files, s)
+		}
+		s.profileReady = s.profileReason == ""
+	}
 	for i, f := range files {
 		if f == nil {
 			continue
@@ -451,7 +474,15 @@ func computeViewFilterSnapshotWithCache(ctx context.Context, r viewFilterRequest
 		aRow, bRow := &s.rows[0], &s.rows[1]
 		first := maxInt(aRow.first, bRow.first+bRow.offset)
 		last := minInt(aRow.last, bRow.last+bRow.offset)
-		axisErr := validateViewFilterDifference(ctx, files, r.pairedA, r.pairedB, first, last, bRow.offset)
+		var axisErr error
+		if r.style.profileSameSpot && s.profileReady {
+			if first > last {
+				axisErr = fmt.Errorf("A/B 当前窗没有共同物理样点")
+				s.profileReady, s.profileReason = false, axisErr.Error()
+			}
+		} else {
+			axisErr = validateViewFilterDifference(ctx, files, r.pairedA, r.pairedB, first, last, bRow.offset)
+		}
 		if axisErr != nil {
 			s.deltaReason = "A/B 采样轴不兼容：" + axisErr.Error()
 			return s, ctx.Err()
@@ -480,7 +511,9 @@ func computeViewFilterSnapshotWithCache(ctx context.Context, r viewFilterRequest
 			diff := make([]float64, n)
 			for j := range diff {
 				diff[j] = a[j] - b[j]
-				if math.IsNaN(diff[j]) || math.IsInf(diff[j], 0) {
+				if s.profileReady && (!seismicFinite(a[j]) || !seismicFinite(b[j])) {
+					diff[j] = math.NaN()
+				} else if math.IsNaN(diff[j]) || math.IsInf(diff[j], 0) {
 					*row = viewFilterRows{}
 					s.deltaReason = "A−B 数值超出有效范围"
 					return s, ctx.Err()
@@ -518,7 +551,9 @@ func viewFilterSameIdentity(a, b os.FileInfo) bool {
 }
 
 func viewFilterSameRowWindow(a, b viewFilterRows) bool {
-	return a.path == b.path && a.ns == b.ns && a.dt == b.dt && a.offset == b.offset && a.first == b.first && a.last == b.last &&
+	// The offset is a display mapping into A's clock. A corrected offset
+	// cannot alter the already-filtered values at the same local B indexes.
+	return a.path == b.path && a.ns == b.ns && a.dt == b.dt && a.first == b.first && a.last == b.last &&
 		a.originUS == b.originUS && slices.Equal(a.traces, b.traces) && slices.Equal(a.coords, b.coords)
 }
 
@@ -722,6 +757,9 @@ func startViewFilterRequest(r viewFilterRequest) {
 	viewFilter.cancel = cancel
 	viewFilter.pendingKey, viewFilter.pendingStyle, viewFilter.pendingSettings = r.key, r.style, r.settings
 	viewFilter.status = "正在从基准样点计算视图滤波…"
+	if r.style.profileSameSpot && r.force == 0 {
+		viewFilter.status = "正在按共同物理坐标准备同位对比…"
+	}
 	setText(cc.status, viewFilter.status)
 	syncPoststackSpectrumControls()
 	frame := viewFilter.frame
@@ -823,6 +861,10 @@ func handleViewFilterReady() {
 			}
 		}
 		viewFilter.status = "未应用滤波：" + r.err.Error()
+		if r.request.style.profileSameSpot && r.request.force == 0 && profileCompareSameSpotRequested() {
+			viewFilter.status = "保留并排查看：" + r.err.Error()
+		}
+		profileCompareLayoutControls()
 		setText(cc.status, viewFilter.status)
 		syncPoststackSpectrumControls()
 		return
@@ -842,11 +884,21 @@ func handleViewFilterReady() {
 	if viewFilter.status == "" {
 		viewFilter.status = "已恢复所选视图的基准数据"
 	}
+	if r.request.style.profileSameSpot && profileCompareSameSpotRequested() {
+		if r.snapshot.profileReady {
+			viewFilter.status = "同位对比已按真实道与绝对时间配准"
+		} else if r.snapshot.profileReason != "" {
+			viewFilter.status = "保留并排查看：" + r.snapshot.profileReason
+		}
+	} else if r.request.style.profileSameSpot && r.snapshot.profileReady {
+		viewFilter.status = "A/B 剖面已按绝对时间对齐"
+	}
 	if r.snapshot.deltaReason != "" && r.request.key.b != "" && r.request.style.size[2][0] > 0 {
 		viewFilter.status += " · 差未计算：" + r.snapshot.deltaReason
 	}
 	setText(cc.status, viewFilter.status)
 	invalidateCompareBase()
+	profileCompareLayoutControls()
 	syncPoststackSpectrumControls()
 	if poststackPendingBDisplay != nil && len(compareB.bgra) > 0 {
 		viewFilter.status = viewFilterStatusForBandpassResult(viewFilter.status, poststackPendingBDisplay)
@@ -985,7 +1037,7 @@ func scheduleCurrentViewFilter() bool {
 	// for this pair when panning/zooming. The legacy raw renderer otherwise
 	// requires a local B to cover all of A's newly selected time window.
 	composite := viewFilter.frame != nil && viewFilterSameComparePair(viewFilter.frame.key, k)
-	if compareMode == 2 || (viewFilterWanted() == nil && viewFilter.requested == nil && !composite) {
+	if compareMode == 2 || (viewFilterWanted() == nil && viewFilter.requested == nil && !composite && !style.profileSameSpot) {
 		return false
 	}
 	if compareTD == nil || poststackCompareInputPreparing() {
@@ -1000,9 +1052,14 @@ func scheduleCurrentViewFilter() bool {
 	cancelPoststackViewFilter()
 	viewFilter.failed = false
 	viewFilter.status = "等待更新当前视图滤波…"
+	if style.profileSameSpot && viewFilter.force == 0 {
+		viewFilter.status = "等待更新同位对比…"
+	}
 	if committedViewFilter() == nil {
-		compareA, compareB, compareD = comparePanel{}, comparePanel{}, comparePanel{}
-		compareDeltaReason = ""
+		if !style.profileSameSpot {
+			compareA, compareB, compareD = comparePanel{}, comparePanel{}, comparePanel{}
+			compareDeltaReason = ""
+		}
 		invalidateCompareBase()
 	}
 	viewFilter.pendingKey, viewFilter.pendingStyle, viewFilter.pendingSettings = k, style, settings
@@ -1049,6 +1106,10 @@ func runScheduledViewFilter() {
 			}
 		}
 		viewFilter.status = "未应用滤波：" + err.Error()
+		if viewFilter.pendingStyle.profileSameSpot && profileCompareSameSpotRequested() {
+			viewFilter.status = "保留并排查看：" + err.Error()
+		}
+		profileCompareLayoutControls()
 		setText(cc.status, viewFilter.status)
 		syncPoststackSpectrumControls()
 	}
@@ -1210,17 +1271,17 @@ func viewFilterPanelRange(panel int) (float64, float64) {
 func viewFilterHover(panel int, x, y float64) string {
 	s := committedViewFilter()
 	if s == nil || panel < 0 || panel >= len(s.rows) {
-		return ""
+		return profileCompareUnfilteredHover(panel, x, y)
 	}
 	row := &s.rows[panel]
-	tr, _, ok := nearestCompareLineTrace(row.traces, row.coords, x)
+	tr, ok := profileSnapshotHoverTrace(s, panel, x, profileCompareCompositeFrame() != nil)
 	if !ok {
-		return ""
+		return " | 无对应有效道"
 	}
 	local := int(math.Round(y)) - row.offset
 	v, err := row.read(tr, local, local)
 	if err != nil {
-		return ""
+		return " | 无有效样点"
 	}
 	label := "未滤波振幅"
 	if panel == 2 {
@@ -1228,7 +1289,7 @@ func viewFilterHover(panel int, x, y float64) string {
 	} else if s.settings[panel].Enabled {
 		label = "滤波振幅"
 	}
-	return fmt.Sprintf(" | %s %.6g", label, v[0])
+	return profileAmplitudeStatus(label, v[0])
 }
 
 func attachViewFilterTraceSelection(selection traceAnalysisSelection) traceAnalysisSelection {

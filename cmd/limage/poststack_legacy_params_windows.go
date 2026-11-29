@@ -249,6 +249,7 @@ func poststackSubmitParamSurface(limited bool, lo, hi float64, limitDirty bool) 
 	}
 	if limitDirty && owner == compareHwnd && compareMode != 2 && s.Color != nil {
 		changed = true
+		s.Color.LockRange = false
 		if limited {
 			s.Color.SetRangePolicy(displaycore.ManualRange)
 			s.Color.Range = displaycore.Range{Min: lo, Max: hi}

@@ -85,6 +85,7 @@ const (
 	deCoverage
 	deCopyExact
 	deTickModeScientific
+	deProfileSize
 )
 
 type displayDraft struct {
@@ -109,6 +110,8 @@ type displayEditor struct {
 	controls, labels                      map[int]uintptr
 	key, axis, identity                   string
 	pageColor, invalid, loading, dragging bool
+	profileSize                           bool
+	profileSizeToken                      string
 	drafts                                map[string]displayDraft
 	stops                                 []displaycore.GradientStop
 	initial                               [2]string
@@ -384,6 +387,7 @@ func displayMakeEditor(w *displayEditor) {
 			w.labels[row.id] = createCtrl(body, "STATIC", row.label, WS_CHILD|poststackToolbarClipSiblings|0x4000, 0, 0, 1, 1, 0)
 		}
 	}
+	profileMakeSizeControls(w)
 	displayEditorCombo(w.controls[deFormat], []string{"自动", "整数", "固定小数", "科学计数"}, 0)
 	displayEditorCombo(w.controls[deTickDivisions], []string{"4", "5", "6", "8", "10"}, 1)
 	displayEditorCombo(w.controls[deTickModeScientific], []string{"自动整洁刻度", "手动间隔", "手动等分"}, 0)
@@ -683,7 +687,13 @@ func displayLoadColorFields(w *displayEditor, m *displaycore.ColorMapping) {
 	displayField(w, deTitle, m.Title)
 	displayField(w, deUnit, m.Unit)
 	displayEditorShowBounds(w, m.Range, false)
-	displayEditorSetPolicy(w, m.EffectiveRangePolicy())
+	labels := []string{"数据全范围（自动）", "百分位范围（自动）", "手动范围"}
+	if poststackSceneColor(w.owner, w.key) {
+		labels[2] = "手动非对称范围"
+		labels = append(labels, "手动 ±M", "锁定当前色标")
+	}
+	displayEditorCombo(w.controls[deRangePolicy], labels, 2)
+	displayEditorLoadRangePolicy(w, *m)
 	displayEditorSetPercentileFields(w, *m)
 	displayField(w, deStep, displayStep(m.Step))
 	displayField(w, deDigits, strconv.Itoa(m.Digits))
@@ -1254,15 +1264,20 @@ func displayEditorSummary(w *displayEditor) {
 		default:
 			d := e.stats.Raw
 			lo, hi := displaycore.FormatCompactNumber(d.Range.Min), displaycore.FormatCompactNumber(d.Range.Max)
-			lines = append(lines, fmt.Sprintf("数据范围：%s ～ %s  ·  %d 个有效样点", lo, hi, d.Count))
+			peak, _ := d.PeakMagnitude()
+			lines = append(lines, fmt.Sprintf("数据范围：%s ～ %s  ·  %d 个有效样点  ·  最大绝对振幅 %s", lo, hi, d.Count, displaycore.FormatAmplitude(peak)))
 			if e.stats.MappedDomain {
 				m := e.stats.Mapped
 				lo, hi = displaycore.FormatAmplitudeBounds(m.Range)
-				lines[0] += fmt.Sprintf("  ·  归一化输入：%s ～ %s", lo, hi)
+				lines[0] += fmt.Sprintf("  ·  AGC 归一化值：%s ～ %s（无量纲）", lo, hi)
 			}
 		}
 		if c, _ := displayCommitted(w.owner, w.key); c.Color != nil {
-			lines = append(lines, "主图已应用范围："+displaycore.FormatCompactNumber(c.Color.Range.Min)+" ～ "+displaycore.FormatCompactNumber(c.Color.Range.Max))
+			prefix := "主图已应用范围："
+			if c.Color.LockRange {
+				prefix = "主图已锁定范围："
+			}
+			lines = append(lines, prefix+displaycore.FormatCompactNumber(c.Color.Range.Min)+" ～ "+displaycore.FormatCompactNumber(c.Color.Range.Max))
 		}
 		if e.s.Compare != nil && !e.s.Compare.CanLink {
 			lines = append(lines, "当前显示变换或 B 状态不支持物理振幅共用。")
@@ -1392,6 +1407,8 @@ func displayEditorUpdateTitleTip(w *displayEditor, e *displaySurfaceState) {
 
 func displayEditorComboControl(id int) bool {
 	switch id {
+	case profileSizeMode, profileSizeXUnit, profileSizeYUnit:
+		return true
 	case deFormat, dePreset, deAxisSelect, deComparePanel, deCompareMode, deTickDivisions, deTickModeScientific, deDistanceMode, deDistanceCalibration, deRangePolicy, dePercentPreset:
 		return true
 	}
@@ -1423,7 +1440,7 @@ func displayLayoutEditorAtDPI(w *displayEditor, dpi int) {
 	displayEditorUpdateTitleTip(w, e)
 	tabEdge := 2 * pad // Body inset plus the inner form inset.
 	moveFrame(w.controls[deTopTabs], tabEdge, px(5), sw-2*tabEdge, head-px(6))
-	if e != nil && e.s.applyPanelStyle != nil {
+	if e != nil && e.s.applyPanelStyle != nil && !w.profileSize {
 		moveFrame(w.controls[deApplyPanels], sw-tabEdge-px(125), px(3), px(125), min(button, head-px(9)))
 		displayEnable(w.controls[deApplyPanels], !w.invalid)
 	} else {
@@ -1561,6 +1578,22 @@ func displayLayoutEditorAtDPI(w *displayEditor, dpi int) {
 		}
 		y += button + m.rowGap
 	}
+	if w.profileSize {
+		profileInitSizeControls(w, false)
+		profileRefreshSizePreview(w)
+		profileSizeLayout(w, fields, textRow)
+		for id, h := range w.controls {
+			if id == deTopTabs || id >= deReset && id <= deApplyPanels || visible[id] {
+				continue
+			}
+			body = append(body, displayEditorPlacement{h: h})
+			if lab := w.labels[id]; lab != 0 {
+				body = append(body, displayEditorPlacement{h: lab})
+			}
+		}
+		displayEditorPlaceWindows(body)
+		return
+	}
 	// The title owns a hover tip and is always single-line. On short
 	// screens its line can share the header row with the compact selectors.
 	var selectorIDs []int
@@ -1611,6 +1644,11 @@ func displayLayoutEditorAtDPI(w *displayEditor, dpi int) {
 		if w.pageColor {
 			policy := displayEditorRangePolicy(w)
 			w.rangeLayoutPolicy = policy
+			maxLabel := "最大值"
+			if displaySelection(w.controls[deRangePolicy]) == displayProfileSymmetricChoice {
+				maxLabel = "半幅 M"
+			}
+			setText(w.labels[deMax], maxLabel)
 			fields(deRangePolicy)
 			fields(deMin, deMax)
 			buttons(deSym, deFit, deCopyExact)
@@ -1622,11 +1660,12 @@ func displayLayoutEditorAtDPI(w *displayEditor, dpi int) {
 				}
 			}
 			textRow(deCoverage, 2)
-			if policy == displaycore.ManualRange {
+			if policy == displaycore.ManualRange && !displayEditorProfileRangeLocked(w) {
 				textRow(dePositionHeading, 1)
 				fields(dePositionLow, dePositionHigh, deApplyPosition)
 			}
 		} else {
+			setText(w.labels[deMax], "最大值")
 			fields(deMin, deMax)
 			buttons(deFit, deCopyExact)
 			textRow(deRangeSummary, 2)
@@ -1714,6 +1753,15 @@ func displayLayoutEditorAtDPI(w *displayEditor, dpi int) {
 		}
 		for _, id := range []int{deMin, deMax, deFit, deReverse, deAuto, deSym, dePreset, deRangePolicy, dePercentPreset, dePercentLow, dePercentHigh, dePositionLow, dePositionHigh, deApplyPosition} {
 			enable := !locked
+			if w.pageColor {
+				switch id {
+				case deMin, deMax, deFit, deSym, dePositionLow, dePositionHigh, deApplyPosition:
+					enable = enable && !displayEditorProfileRangeLocked(w)
+				}
+				if displaySelection(w.controls[deRangePolicy]) == displayProfileSymmetricChoice && (id == deMin || id == deSym) {
+					enable = false
+				}
+			}
 			if w.pageColor && id == deFit {
 				enable = enable && displayRangeFor(w.owner, w.key, displayEditorCompareLinked(w)).Valid()
 			}
@@ -2084,6 +2132,40 @@ func displayEditorCommand(w *displayEditor, id, code int) {
 	if w.loading {
 		return
 	}
+	if id == deProfileSize && profileEditorSupports(w) {
+		if !w.profileSize {
+			displayStoreDraft(w)
+			w.profileSize = true
+			profileInitSizeControls(w, false)
+			setText(w.status, "横向或纵向留空：保留该轴；应用前核对下方实际覆盖。")
+			displayLayoutEditor(w)
+		}
+		return
+	}
+	if w.profileSize {
+		switch id {
+		case deApply, deOK:
+			profileCommitSizeEditor(w, id == deOK)
+			return
+		case deReset:
+			profileInitSizeControls(w, true)
+			displayLayoutEditor(w)
+			return
+		case deColor, deAxis:
+			w.profileSize = false
+			w.pageColor = id == deColor
+			if w.pageColor {
+				w.section = w.tabSections[0]
+			} else {
+				w.section = w.tabSections[1]
+			}
+			displayLoadDraft(w)
+			return
+		}
+	}
+	if profileSizeCommand(w, id, code) {
+		return
+	}
 	e := displayEditorSurface(w)
 	if e == nil {
 		return
@@ -2107,7 +2189,37 @@ func displayEditorCommand(w *displayEditor, id, code int) {
 			return
 		}
 		next := displayEditorRangePolicy(w)
-		displayEditorSetPolicy(w, next)
+		switch displaySelection(w.controls[id]) {
+		case displayProfileLockedChoice:
+			current, _ := displayCommitted(w.owner, w.key)
+			if current.Color == nil || !current.Color.Range.Valid() {
+				w.stateError = "没有可锁定的有效色标范围。"
+				displayEditorSetPolicy(w, next)
+				return
+			}
+			displayCheck(w.controls[deSym], false)
+			displayCheck(w.controls[deAuto], false)
+			displayEditorShowBounds(w, current.Color.Range, true)
+		case displayProfileSymmetricChoice:
+			if draft, _, err := displayEditorTypedBounds(w, nil); err == nil || draft.Valid() {
+				if r := draft.Symmetric(); r.Valid() {
+					displayEditorShowBounds(w, r, true)
+				}
+			} else if current, _ := displayCommitted(w.owner, w.key); current.Color != nil {
+				if r := current.Color.Range.Symmetric(); r.Valid() {
+					displayEditorShowBounds(w, r, true)
+				}
+			}
+			displayCheck(w.controls[deSym], true)
+			displayCheck(w.controls[deAuto], false)
+			w.exactBounds.last = 1
+		default:
+			wasSymmetric := displayChecked(w.controls[deSym])
+			displayEditorSetPolicy(w, next)
+			if next == displaycore.ManualRange && wasSymmetric && poststackSceneColor(w.owner, w.key) {
+				displayCheck(w.controls[deSym], false)
+			}
+		}
 		if next != displaycore.ManualRange {
 			displayRequestMappingStats(w.owner, w.key, displayEditorCompareLinked(w))
 		}
@@ -2540,7 +2652,7 @@ func displayEditorPaint(w *displayEditor, dc uintptr) {
 	}
 	left, right := pixel(m.Range.Min), pixel(m.Range.Max)
 	handle := displaycore.RGB{R: 45, G: 78, B: 130}
-	if w.section == displayPageRange && !displayEditorColorRangeLocked(w) {
+	if w.section == displayPageRange && !displayEditorColorRangeLocked(w) && !displayEditorProfileRangeLocked(w) {
 		handle = displaycore.RGB{R: 33, G: 101, B: 180}
 	}
 	line(left, handle)
@@ -2577,6 +2689,8 @@ func displayEditorPaint(w *displayEditor, dc uintptr) {
 		switch {
 		case displayEditorColorRangeLocked(w):
 			help = "色表和映射范围跟随 A。"
+		case displayEditorProfileRangeLocked(w):
+			help = "色标端点已锁定；选择其他范围方式可解锁。"
 		case m.Symmetric:
 			help = "拖动任一端对称调整。"
 		case m.EffectiveRangePolicy() != displaycore.ManualRange:
@@ -2850,6 +2964,11 @@ func displayEditorProc(h uintptr, msg uint32, wp, lp uintptr) uintptr {
 		switch msg {
 		case displayRefreshEditorLiveMessage:
 			w.viewportRefreshPending = false
+			if w.profileSize {
+				profileInitSizeControls(w, false)
+				profileRefreshSizePreview(w)
+				return 0
+			}
 			displayEditorRefreshViewport(w)
 			return 0
 		case displayRefreshComparePickerMessage:

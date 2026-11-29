@@ -55,6 +55,7 @@ func cancelPoststackCompareToolDrag(release bool) {
 }
 
 func setPoststackCompareTool(tool poststackCanvasTool) {
+	profileCancelPan(true)
 	cancelPoststackCompareToolDrag(true)
 	compareTool = tool
 	syncPoststackCompareToolButtons()
@@ -66,13 +67,13 @@ func setPoststackCompareTool(tool poststackCanvasTool) {
 	}
 	switch tool {
 	case poststackToolZoom:
-		setText(cc.status, "Zoom：在剖面中拖框放大；A/B/差按数据坐标同步，Esc 退出。")
+		setText(cc.status, "缩放：左拖框选，滚轮以光标为锚；右击缩放按钮选横轴／纵轴，Esc 返回手形浏览。")
 	case poststackToolTrace:
 		setText(cc.status, "单道分析：单击 A、B 或差值图选择一道；Esc 退出选道。")
 	case poststackToolRect, poststackToolEllipse, poststackToolLine:
 		setText(cc.status, "标注模式：在任一剖面中拖动；A/B/差按数据坐标同步，Esc 退出。")
 	default:
-		setText(cc.status, "导航模式：使用工具栏选择框选缩放、单道分析或标注。")
+		setText(cc.status, "浏览：左拖移动已放大的剖面；Shift+左拖临时框选，滚轮缩放，Ctrl+滚轮只缩放纵轴。")
 	}
 }
 
@@ -90,7 +91,7 @@ func poststackCompareToolCursor(tool poststackCanvasTool, panning bool) uintptr 
 	if tool != poststackToolIdle {
 		return IDC_CROSS
 	}
-	return IDC_ARROW
+	return IDC_HAND
 }
 
 func setPoststackCompareToolCursor(owner uintptr) bool {
@@ -102,16 +103,17 @@ func setPoststackCompareToolCursor(owner uintptr) bool {
 		return false
 	}
 	pScreenToClient.Call(owner, uintptr(unsafe.Pointer(&pt)))
-	if !compareFilterPanDragging {
-		inside := false
-		for panel := 0; panel < comparePanelCount(); panel++ {
-			inside = inside || comparePointInRect(int(pt.X), int(pt.Y), comparePanelRect(panel))
-		}
+	if !compareFilterPanDragging && profileDragging == nil {
+		inside := profileComparePanelAtPixel(int(pt.X), int(pt.Y)) >= 0
 		if !inside {
 			return false
 		}
 	}
-	c, _, _ := pLoadCursorW.Call(0, poststackCompareToolCursor(compareTool, compareFilterPanDragging))
+	cursor := poststackCompareToolCursor(compareTool, compareFilterPanDragging || profileDragging != nil)
+	if compareMode == 2 && compareTool == poststackToolIdle && profileDragging == nil {
+		cursor = IDC_ARROW
+	}
+	c, _, _ := pLoadCursorW.Call(0, cursor)
 	if c == 0 {
 		return false
 	}
