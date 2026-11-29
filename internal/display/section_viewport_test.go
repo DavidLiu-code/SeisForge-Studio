@@ -46,3 +46,17 @@ func TestSectionViewportDistanceSpanAndDPI(t *testing.T) {
 		}
 	}
 }
+
+func TestSectionViewportCountsEvenTraceSpan(t *testing.T) {
+	positions := make([]int32, 201)
+	for i := range positions {
+		positions[i] = int32(i)
+	}
+	for _, centre := range []float64{0, 100, 100.5, 200} {
+		view, err := ResolveSectionAxis(SectionAxisRequest{Size: SectionSpan, Values: Range{Max: 99}, Data: Range{0, 200}, Centre: centre, WholeSlots: true})
+		first, last, ok := SectionCentreIndices(positions, view)
+		if err != nil || !ok || last-first+1 != 100 {
+			t.Fatalf("centre %g: asked for 100 trace centres, got %d (%+v, %v)", centre, last-first+1, view, err)
+		}
+	}
+}

@@ -33,6 +33,7 @@ type profileDisplayTemplate struct {
 	LinkAB    bool
 	LinkDelta bool
 	Mode      int
+	Panels    int // explicit choice for parallel templates, zero in older preferences
 	Opacity   float64
 	Wave      poststackWaveStyle
 }
@@ -530,6 +531,12 @@ func profileCaptureDisplayTemplate(owner uintptr) (t profileDisplayTemplate, err
 	if owner == compareHwnd {
 		t.Mode, t.Opacity = profileCompareTemplateMode()
 		t.LinkAB, t.LinkDelta = seismicCompareColorLinks()
+		if profileCompareMode(t.Mode) == profileParallel && compareWorkspaceActive {
+			t.Panels = 2
+			if compareShowDiff {
+				t.Panels = 3
+			}
+		}
 	}
 	for panel := range t.Colors {
 		if owner == hwnd && panel > 0 {
@@ -619,6 +626,9 @@ func profileApplyDisplayTemplate(owner uintptr, t profileDisplayTemplate) error 
 		styleChanged := poststackWaveDisplay != t.Wave
 		poststackApplyWaveDisplay(t.Wave.effective())
 		profileCompareApplyTemplateMode(t.Mode, t.Opacity)
+		if profileCompareMode(t.Mode) == profileParallel && (t.Panels == 2 || t.Panels == 3) {
+			profileCompareSetThirdPane(owner, t.Panels == 3)
+		}
 		if styleChanged {
 			renderCompareLine()
 		}

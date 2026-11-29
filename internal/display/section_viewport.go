@@ -23,6 +23,7 @@ type SectionAxisRequest struct {
 	Data        Range
 	Centre      float64
 	Pixels, DPI int
+	WholeSlots  bool // count-mode span, in whole logical trace centres
 }
 
 func ResolveSectionAxis(q SectionAxisRequest) (Range, error) {
@@ -51,6 +52,14 @@ func ResolveSectionAxis(q SectionAxisRequest) (Range, error) {
 		return q.Data, nil
 	}
 	start := math.Max(q.Data.Min, math.Min(q.Data.Max-span, q.Centre-span/2))
+	if q.WholeSlots && q.Size == SectionSpan {
+		if math.Trunc(span) != span {
+			return Range{}, errors.New("道数跨度必须为整数")
+		}
+		// If the viewport is centred on a trace, an even size otherwise
+		// gives two half-slot boundaries and can include one fewer centre.
+		start = math.Max(q.Data.Min, math.Min(q.Data.Max-span, q.Data.Min+math.Round(start-q.Data.Min)))
+	}
 	return Range{Min: start, Max: start + span}, nil
 }
 

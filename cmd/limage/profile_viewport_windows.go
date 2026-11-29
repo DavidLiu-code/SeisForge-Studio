@@ -234,7 +234,7 @@ func profileSizedAxis(unit, mode int, req, now, data d.Range, reference *d.Dista
 		}
 	}
 	req.Min, req.Max = req.Min*scale, req.Max*scale
-	result, err := d.ResolveSectionAxis(d.SectionAxisRequest{Size: d.SectionSizing(mode), Values: req, Current: now, Data: data, Centre: now.Min + (now.Max-now.Min)/2, Pixels: px, DPI: dpi})
+	result, err := d.ResolveSectionAxis(d.SectionAxisRequest{Size: d.SectionSizing(mode), Values: req, Current: now, Data: data, Centre: now.Min + (now.Max-now.Min)/2, Pixels: px, DPI: dpi, WholeSlots: unit == 2})
 	if err != nil || reference == nil {
 		return result, err
 	}

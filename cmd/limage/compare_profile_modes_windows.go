@@ -288,17 +288,20 @@ func showProfileCompareCompositeMenu(owner, control, lp uintptr) bool {
 			setPoststackCompareWorkspace(true)
 		}
 		profileCompareSetMode(profileParallel)
-		tri := command == 12
-		if compareActiveB() && compareShowDiff != tri {
-			pSendMessageW.Call(cc.diff, BM_SETCHECK, uintptr(boolToInt(tri)), 0)
-			pSendMessageW.Call(owner, WM_COMMAND, IDCMP_DIFF, 0)
-		}
+		profileCompareSetThirdPane(owner, command == 12)
 	case command == 10:
 		profileCompareSelectSide(profileModes.previous)
 	case command >= 2 && command <= 5:
 		profileCompareSetMode(profileCompareMode(command - 1))
 	}
 	return true
+}
+
+func profileCompareSetThirdPane(owner uintptr, show bool) {
+	if owner == compareHwnd && cc.diff != 0 && compareActiveB() && compareShowDiff != show {
+		pSendMessageW.Call(cc.diff, BM_SETCHECK, uintptr(boolToInt(show)), 0)
+		pSendMessageW.Call(owner, WM_COMMAND, IDCMP_DIFF, 0)
+	}
 }
 
 // Reuse the existing third chrome row. Width is reserved from the status text
