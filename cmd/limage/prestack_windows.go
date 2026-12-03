@@ -3500,6 +3500,7 @@ func prestackHoverGather(x, y int) {
 }
 
 func paintPrestack(hdc uintptr) {
+	displayBeginPaint(prestackHwnd)
 	r := clientRect(prestackHwnd)
 	w, h := int(r.Right), int(r.Bottom)
 	if w < 1 || h < 1 {
@@ -4419,43 +4420,54 @@ func prestackGatherFigureTitle(state *prestackSession, positions []float64) stri
 	return title
 }
 func prestackMapPixel(x, y float64) (int, int) {
-	r := prestackSceneRect()
-	b := prestackState.mapBounds
-	dx, dy := b.XMax-b.XMin, b.YMax-b.YMin
-	if dx <= 0 {
-		dx = 1
-	}
-	if dy <= 0 {
-		dy = 1
-	}
-	scale := math.Min(float64(r.Right-r.Left)/dx, float64(r.Bottom-r.Top)/dy) * .94
-	cx, cy := float64(r.Left+r.Right)/2, float64(r.Top+r.Bottom)/2
-	return int(cx + (x-(b.XMin+b.XMax)/2)*scale), int(cy - (y-(b.YMin+b.YMax)/2)*scale)
+	r, _, _, xAxis, yAxis := prestackGeometryAxes()
+	return xAxis.Pixel(x, int(r.Left), int(r.Right)), chartAxisY(yAxis, y, r)
 }
 func prestackMapWorld(x, y int) (float64, float64) {
-	r := prestackSceneRect()
-	b := prestackState.mapBounds
-	dx, dy := b.XMax-b.XMin, b.YMax-b.YMin
-	if dx <= 0 {
-		dx = 1
+	r, _, _, xAxis, yAxis := prestackGeometryAxes()
+	w, h := rectWH(r)
+	if w <= 0 || h <= 0 {
+		return 0, 0
 	}
-	if dy <= 0 {
-		dy = 1
+	fx := float64(x-int(r.Left)) / float64(w)
+	fy := float64(y-int(r.Top)) / float64(h)
+	if !yAxis.Down {
+		fy = 1 - fy
 	}
-	scale := math.Min(float64(r.Right-r.Left)/dx, float64(r.Bottom-r.Top)/dy) * .94
-	return (float64(x)-float64(r.Left+r.Right)/2)/scale + (b.XMin+b.XMax)/2, (float64(r.Top+r.Bottom)/2-float64(y))/scale + (b.YMin+b.YMax)/2
+	return xAxis.ValueAtFraction(fx), yAxis.ValueAtFraction(fy)
 }
 func paintPrestackGeometry(hdc uintptr) {
 	idx := prestackState.index
-	r := prestackSceneRect()
+	outer := prestackSceneRect()
 	if idx == nil || !idx.Bounds.Valid {
-		drawAxisText(hdc, "没有可用 XY 坐标。道集仍可按有效头字段浏览；请在 Mapping 检查坐标字节和单位。", int(r.Left), int(r.Top), int(r.Right), int(r.Bottom), DT_LEFT|DT_WORDBREAK)
+		drawAxisText(hdc, "没有可用 XY 坐标。道集仍可按有效头字段浏览；请在 Mapping 检查坐标字节和单位。", int(outer.Left), int(outer.Top), int(outer.Right), int(outer.Bottom), DT_LEFT|DT_WORDBREAK)
 		return
 	}
+	r, xBase, yBase, xAxis, yAxis := prestackGeometryAxes()
+	if r.Right <= r.Left || r.Bottom <= r.Top {
+		return
+	}
+	registerPrestackGeometryChart(r, outer, xBase, yBase, idx)
+	// Reapply the layout after loading persisted colorbar visibility.
+	newPlot, _, _, effectiveX, effectiveY := prestackGeometryAxes()
+	xAxis, yAxis = effectiveX, effectiveY
+	if newPlot != r {
+		r = newPlot
+		if r.Right <= r.Left || r.Bottom <= r.Top {
+			return
+		}
+		registerPrestackGeometryChart(r, outer, xBase, yBase, idx)
+	}
+	mapPixel := func(x, y float64) (int, int) {
+		return xAxis.Pixel(x, int(r.Left), int(r.Right)), chartAxisY(yAxis, y, r)
+	}
 	saved, _, _ := pSaveDC.Call(hdc)
-	pIntersectClipRect.Call(hdc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom))
+	pIntersectClipRect.Call(hdc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right+1), uintptr(r.Bottom+1))
 	point := func(x, y float64, color uintptr, size int) {
-		px, py := prestackMapPixel(x, y)
+		if x < xAxis.View.Min || x > xAxis.View.Max || y < yAxis.View.Min || y > yAxis.View.Max {
+			return
+		}
+		px, py := mapPixel(x, y)
 		if px < int(r.Left) || px > int(r.Right) || py < int(r.Top) || py > int(r.Bottom) {
 			return
 		}
@@ -4477,12 +4489,7 @@ func paintPrestackGeometry(hdc uintptr) {
 			point(t.MidpointX, t.MidpointY, 0x00909090, 1)
 		}
 	}
-	maxFold := 1
-	for _, b := range idx.Bins {
-		if b.Fold > maxFold {
-			maxFold = b.Fold
-		}
-	}
+	foldColor := prestackGeometryFoldColor()
 	binStride := maxInt(1, (len(idx.Bins)+19999)/20000)
 	for i := 0; i < len(idx.Bins); i += binStride {
 		b := idx.Bins[i]
@@ -4490,8 +4497,8 @@ func paintPrestackGeometry(hdc uintptr) {
 			continue
 		}
 		if prestackState.mapLayers[4] {
-			ratio := float64(b.Fold) / float64(maxFold)
-			point(b.X, b.Y, uintptr(uint32(220*(1-ratio))<<16|uint32(120+100*(1-ratio))<<8|uint32(40+215*ratio)), 3)
+			c := foldColor.ColorAt(float64(b.Fold))
+			point(b.X, b.Y, rgbRef(c.R, c.G, c.B), 3)
 		} else if prestackState.mapLayers[3] {
 			point(b.X, b.Y, 0x008B7055, 2)
 		}
@@ -4516,7 +4523,6 @@ func paintPrestackGeometry(hdc uintptr) {
 				oldPen, _, _ := pSelectObject.Call(hdc, pen)
 				if prestackState.linkIndex < len(points) {
 					p := points[prestackState.linkIndex]
-					px, py := prestackMapPixel(p.X, p.Y)
 					for _, oi := range assoc.CounterpartIndices {
 						if oi < 0 || oi >= len(other) {
 							continue
@@ -4524,9 +4530,9 @@ func paintPrestackGeometry(hdc uintptr) {
 						if !p.HasCoordinates || !other[oi].HasCoordinates {
 							continue
 						}
-						ox, oy := prestackMapPixel(other[oi].X, other[oi].Y)
-						pMoveToEx.Call(hdc, uintptr(px), uintptr(py), 0)
-						pLineTo.Call(hdc, uintptr(ox), uintptr(oy))
+						if x0, y0, x1, y1, clipped := chartClipSegment(xAxis, yAxis, p.X, p.Y, other[oi].X, other[oi].Y, r); clipped {
+							drawLine(hdc, x0, y0, x1, y1)
+						}
 					}
 				}
 				pSelectObject.Call(hdc, oldPen)
@@ -4547,18 +4553,21 @@ func paintPrestackGeometry(hdc uintptr) {
 		drawCrookedZoomRectangle(hdc, prestackState.dragX, prestackState.dragY, prestackState.dragCurrentX, prestackState.dragCurrentY)
 	}
 	pRestoreDC.Call(hdc, saved)
-	drawAxisText(hdc, fmt.Sprintf("X %.6g..%.6g   Y %.6g..%.6g | %d traces / %d bins | 左拖放大，右拖平移，滚轮缩放，双击 Bin/Source/Receiver 打开道集", idx.Bounds.XMin, idx.Bounds.XMax, idx.Bounds.YMin, idx.Bounds.YMax, len(idx.Records), len(idx.Bins)), int(r.Left), int(r.Bottom)+8, int(r.Right), int(r.Bottom)+32, DT_LEFT|DT_SINGLELINE)
+	displayDrawAxes(hdc, r, xAxis, yAxis)
+	drawPrestackGeometryFoldBar(hdc, outer, r)
+	drawAxisText(hdc, fmt.Sprintf("%d traces / %d bins | 左拖放大，右拖平移，滚轮缩放，双击 Bin/Source/Receiver 打开道集", len(idx.Records), len(idx.Bins)), int(outer.Left), int(outer.Top)-24, int(outer.Right), int(outer.Top)-2, DT_LEFT|DT_SINGLELINE)
 }
 func prestackHitBin(x, y int) int {
-	if prestackState.index == nil {
+	if prestackState.index == nil || !prestackPointInside(x, y) {
 		return -1
 	}
+	r, _, _, xAxis, yAxis := prestackGeometryAxes()
 	best, distance := -1, 64.0
 	for i, b := range prestackState.index.Bins {
-		if !b.HasCoordinates {
+		if !b.HasCoordinates || b.X < xAxis.View.Min || b.X > xAxis.View.Max || b.Y < yAxis.View.Min || b.Y > yAxis.View.Max {
 			continue
 		}
-		px, py := prestackMapPixel(b.X, b.Y)
+		px, py := xAxis.Pixel(b.X, int(r.Left), int(r.Right)), chartAxisY(yAxis, b.Y, r)
 		d := float64((px-x)*(px-x) + (py-y)*(py-y))
 		if d < distance {
 			best, distance = i, d
@@ -4573,17 +4582,8 @@ func prestackHitAcquisition(x, y int) (prestackcore.GatherType, prestackcore.Acq
 	}
 	// Pick in screen space so zoom/pan and non-square client areas retain the
 	// same hit tolerance as the drawn points.
-	b := prestackState.mapBounds
-	r := prestackSceneRect()
-	dx, dy := b.XMax-b.XMin, b.YMax-b.YMin
-	if dx <= 0 {
-		dx = 1
-	}
-	if dy <= 0 {
-		dy = 1
-	}
-	scale := math.Min(float64(r.Right-r.Left)/dx, float64(r.Bottom-r.Top)/dy) * .94
-	trf := prestackcore.AcquisitionScreenTransform{OriginX: float64(r.Left+r.Right)/2 - (b.XMin+b.XMax)/2*scale, OriginY: float64(r.Top+r.Bottom)/2 + (b.YMin+b.YMax)/2*scale, ScaleX: scale, ScaleY: -scale}
+	r, _, _, xAxis, yAxis := prestackGeometryAxes()
+	trf := prestackGeometryDisplayTransform(r, xAxis, yAxis)
 	bestKind := prestackcore.GatherCMP
 	var best prestackcore.AcquisitionPick
 	found := false
@@ -4592,7 +4592,7 @@ func prestackHitAcquisition(x, y int) (prestackcore.GatherType, prestackcore.Acq
 			continue
 		}
 		p, ok := prestackState.index.PickAcquisitionPoint(kind, float64(x), float64(y), trf, 10)
-		if ok && (!found || p.DistancePx < best.DistancePx) {
+		if ok && p.Point.X >= xAxis.View.Min && p.Point.X <= xAxis.View.Max && p.Point.Y >= yAxis.View.Min && p.Point.Y <= yAxis.View.Max && (!found || p.DistancePx < best.DistancePx) {
 			bestKind, best, found = kind, p, true
 		}
 	}
@@ -4688,6 +4688,9 @@ func commitPrestackPendingCtrlClick() {
 }
 func prestackPointInside(x, y int) bool {
 	r := prestackSceneRect()
+	if prestackState.page == 1 {
+		r, _, _, _, _ = prestackGeometryAxes()
+	}
 	return x >= int(r.Left) && x < int(r.Right) && y >= int(r.Top) && y < int(r.Bottom)
 }
 
@@ -5283,6 +5286,12 @@ func prestackWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case WM_LBUTTONUP, WM_RBUTTONUP:
 		if !prestackState.dragging {
+			if msg == WM_RBUTTONUP {
+				x, y := mousePoint(lParam)
+				if displaySurfaceClick(h, x, y, true) {
+					return 0
+				}
+			}
 			return 0
 		}
 		prestackState.dragging = false
@@ -5292,6 +5301,10 @@ func prestackWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		x, y := prestackState.dragCurrentX, prestackState.dragCurrentY
 		dx, dy := absInt(x-prestackState.dragX), absInt(y-prestackState.dragY)
+		if msg == WM_RBUTTONUP && dx < 4 && dy < 4 && displaySurfaceClick(h, x, y, true) {
+			prestackState.ctrlClick = false
+			return 0
+		}
 		r := prestackSceneRect()
 		if prestackState.page == 3 {
 			panels := prestackComparePanelRects()
@@ -5390,6 +5403,10 @@ func prestackWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case WM_LBUTTONDBLCLK:
 		x, y := int(int16(lParam&0xffff)), int(int16(lParam>>16))
+		if wParam&prestackMKControl == 0 && displaySurfaceClick(h, x, y, false) {
+			cancelPrestackPointerDrag(true)
+			return 0
+		}
 		if !prestackPointInside(x, y) {
 			return 0
 		}
@@ -5464,7 +5481,12 @@ func prestackWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			pDestroyWindow.Call(h)
 		}
 		return 0
+	case 0x007B: // WM_CONTEXTMENU
+		if displayContextMenu(h, lParam) {
+			return 0
+		}
 	case WM_DESTROY:
+		displayCloseOwner(h)
 		destroyPrestackAuxWindows()
 		if prestackBatchEditorWindow != nil && prestackBatchEditorWindow.hwnd != 0 {
 			// The editor is metadata-only, but it is owned by this workspace

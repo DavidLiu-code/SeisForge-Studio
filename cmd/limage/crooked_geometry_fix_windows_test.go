@@ -229,19 +229,19 @@ func TestCrookedGeometryFixSelectionQueuesHitBeforeActivation(t *testing.T) {
 	}
 }
 
-func TestPrestackMVPReleaseIdentity(t *testing.T) {
+func TestWindowsReleaseIdentity(t *testing.T) {
 	if APP_NAME != "SeisForge Studio" {
 		t.Fatalf("unexpected application name: %q", APP_NAME)
 	}
-	if APP_VERSION != "1.10.4" {
+	if APP_VERSION != "1.10.5" {
 		t.Fatalf("unexpected application version: %q", APP_VERSION)
 	}
 	build, err := os.ReadFile(filepath.Join("..", "..", "build_windows_release.ps1"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(build), `SeisForgeStudio_v1.10.4_compare_x64.exe`) || !strings.Contains(string(build), `-H=windowsgui`) {
-		t.Fatal("release script does not target the v1.10.4 Windows GUI artifact")
+	if !strings.Contains(string(build), `SeisForgeStudio_v`+APP_VERSION+`_x64.exe`) || !strings.Contains(string(build), `-H=windowsgui`) {
+		t.Fatalf("release script does not target the v%s Windows GUI artifact", APP_VERSION)
 	}
 }
 

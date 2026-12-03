@@ -122,6 +122,132 @@ func TestExportDifferenceSection(t *testing.T) {
 	}
 }
 
+func TestExportDifferenceSectionContextCancellationLeavesNoOutput(t *testing.T) {
+	d := t.TempDir()
+	aPath, bPath := filepath.Join(d, "a.sgy"), filepath.Join(d, "b.sgy")
+	out := filepath.Join(d, "diff.sgy")
+	makeExportSynthetic(t, aPath, 0)
+	makeExportSynthetic(t, bPath, 1)
+	a, err := Open(aPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := Open(bPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = ExportDifferenceSectionContext(ctx, out, a, b, []int64{0, 1, 2}, []int64{0, 1, 2}, 0, 10, nil)
+	if err == nil {
+		t.Fatal("expected cancellation")
+	}
+	if _, statErr := os.Stat(out); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("cancelled export left destination: %v", statErr)
+	}
+	matches, globErr := filepath.Glob(filepath.Join(d, ".diff.sgy.difference-*.tmp"))
+	if globErr != nil {
+		t.Fatal(globErr)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("cancelled export left temporary files: %v", matches)
+	}
+	if err = ExportDifferenceSectionContext(context.Background(), bPath, a, b, []int64{0}, []int64{0}, 0, 1, nil); err == nil {
+		t.Fatal("expected refusal to overwrite B source")
+	}
+}
+
+func TestExportFloatSectionWritesProcessedSamplesAndRejectsOverwrite(t *testing.T) {
+	d := t.TempDir()
+	src := filepath.Join(d, "src.sgy")
+	out := filepath.Join(d, "processed.sgy")
+	makeExportSynthetic(t, src, 0)
+	// Exercise the format conversion path with a non-IEEE source. The
+	// processed export must still publish IEEE float32 (format 5), while
+	// retaining the source geometry and trace headers.
+	f, err := os.OpenFile(src, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.WriteAt([]byte{0, 1}, 3224); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	values := [][]float32{
+		{10, 11, 12, 13},
+		{20, 21, 22, 23},
+	}
+	if err := s.ExportFloatSection(out, FloatSectionExportOptions{
+		TraceIndices: []int64{1, 4}, Samples: values, SampleStart: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := Open(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if e.Info.TraceCount != 2 || e.Info.SamplesPerTrace != 4 || e.Info.FormatCode != 5 {
+		t.Fatalf("bad processed info: %+v", e.Info)
+	}
+	v, err := e.ReadSample(1, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(v-23) > 1e-6 {
+		t.Fatalf("expected processed sample 23, got %g", v)
+	}
+	h, err := e.rawTraceHeader(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := signed16(h[108:110], e.Info.Endian); got != 4 {
+		t.Fatalf("delay time expected 4 ms, got %d", got)
+	}
+	if err := s.ExportFloatSection(out, FloatSectionExportOptions{
+		TraceIndices: []int64{1, 4}, Samples: values, SampleStart: 2,
+	}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected existing-target refusal, got %v", err)
+	}
+}
+
+func TestExportFloatSectionRejectsInvalidSamplesAndCancels(t *testing.T) {
+	d := t.TempDir()
+	src := filepath.Join(d, "src.sgy")
+	makeExportSynthetic(t, src, 0)
+	s, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	out := filepath.Join(d, "bad.sgy")
+	if err := s.ExportFloatSection(out, FloatSectionExportOptions{
+		TraceIndices: []int64{0}, Samples: [][]float32{{float32(math.NaN())}},
+	}); err == nil || !strings.Contains(err.Error(), "not finite") {
+		t.Fatalf("expected non-finite rejection, got %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.ExportFloatSection(out, FloatSectionExportOptions{
+		TraceIndices: []int64{0}, Samples: [][]float32{{1}}, Context: ctx,
+	}); err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cancelled export left destination: %v", err)
+	}
+}
+
 func putExportTestU32(dst []byte, value uint32, endian Endian) {
 	if endian == Big {
 		binary.BigEndian.PutUint32(dst, value)

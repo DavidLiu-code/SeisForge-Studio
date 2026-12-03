@@ -143,6 +143,7 @@ type crookedSession struct {
 	currentPosition      int
 	currentSample        int
 	indices              []byte
+	displayValues        []float64
 	bgra                 []byte
 	imageWidth           int
 	imageHeight          int
@@ -271,6 +272,7 @@ type crookedRenderResult struct {
 	deliveryEpoch int64
 	gen           int64
 	indices       []byte
+	values        []float64
 	bgra          []byte
 	width         int
 	height        int
@@ -670,7 +672,11 @@ func crookedSectionRect() RECT {
 	cw, ch := clientSize(crookedHwnd)
 	mapRect := crookedMapRect()
 	top := int(mapRect.Bottom) + 48
-	return RECT{Left: 58, Top: int32(top), Right: int32(maxInt(120, cw-26)), Bottom: int32(maxInt(top+100, ch-38))}
+	right := cw - 26
+	if !remainingColorHidden(crookedHwnd, displayCrookedSectionKey) {
+		right -= 70
+	}
+	return RECT{Left: 58, Top: int32(top), Right: int32(maxInt(120, right)), Bottom: int32(maxInt(top+100, ch-44))}
 }
 
 func rectContains(rect RECT, x, y int) bool {
@@ -794,6 +800,7 @@ func startCrookedProject(p *projectcore.CrookedProject, workspaceGeneration uint
 	crookedState.activeLine, crookedState.hoverLine = -1, -1
 	crookedState.dataset, crookedState.geometry = nil, nil
 	crookedState.indices, crookedState.bgra = nil, nil
+	crookedState.displayValues = nil
 	crookedState.errorText = ""
 	crookedState.pseudoRange = pseudo3dcore.XYRange{}
 	crookedState.rangeGeneration++
@@ -1179,6 +1186,9 @@ func crookedTraceAnalysisSelectionAt(x, y int) (traceAnalysisSelection, bool) {
 	position := clampInt(crookedPositionAtSectionX(x), 0, len(geometry.TraceIndices)-1)
 	section := crookedSectionRect()
 	fractionY := float64(clampInt(y-int(section.Top), 0, int(section.Bottom-section.Top))) / float64(maxInt(1, int(section.Bottom-section.Top)))
+	if _, rev := crookedDisplayReverse(true); rev {
+		fractionY = 1 - fractionY
+	}
 	sample := crookedState.sampleStart + int(math.Round(fractionY*float64(crookedState.sampleEnd-crookedState.sampleStart)))
 	path := crookedState.dataset.Path
 	lineName := filepath.Base(path)
@@ -1452,6 +1462,7 @@ func startCrookedPrepare(data *dataset.SeismicDataset, workspaceGeneration uint6
 	crookedState.currentPosition = 0
 	crookedState.currentSample = sampleStart
 	crookedState.indices, crookedState.bgra = nil, nil
+	crookedState.displayValues = nil
 	crookedState.errorText = ""
 	crookedState.loading, crookedState.rendering = true, false
 	crookedState.progress = 0
@@ -1660,6 +1671,8 @@ func startCrookedRender() {
 	path := crookedState.path
 	sampleStart, sampleEnd := crookedState.sampleStart, crookedState.sampleEnd
 	gain, palette := crookedState.gainPercent, crookedState.paletteIndex
+	mapping, edited := displayCommitted(crookedHwnd, displayCrookedSectionKey)
+	normalize := agc
 	gen := atomic.AddInt64(&crookedRenderGen, 1)
 	progressGen := atomic.LoadInt64(&crookedLoadGen)
 	deliveryEpoch := crookedDeliverySnapshot()
@@ -1675,18 +1688,28 @@ func startCrookedRender() {
 			return
 		}
 		defer reader.Close()
-		options := segy.RenderOptions{Width: width, Height: height, AGC: agc, ClipPercent: clipPercent, GainPercent: gain,
+		options := segy.RenderOptions{Width: width, Height: height, AGC: normalize, ClipPercent: clipPercent, GainPercent: gain,
 			UseValueLimits: false, SampleStart: sampleStart, SampleEnd: sampleEnd, DisplayMode: renderDisplayMode,
 			Progress: func(done, total int) {
 				if total > 0 {
 					postCrookedProgress(loadGen, 92+8*done/total)
 				}
 			}}
+		options.KeepInvalid = true
+		options.CaptureDisplayValues = func(vals []float64) { result.values = append([]float64(nil), vals...) }
+		if edited && mapping.Color != nil {
+			options.UseValueLimits, options.MinValue, options.MaxValue = true, mapping.Color.Range.Min, mapping.Color.Range.Max
+		}
 		pixels, stats, err := reader.RenderTracePositions(traceIndices, positions, positionStart, positionEnd, options)
 		if err != nil {
 			result.err = err
 		} else {
-			result.indices, result.bgra, result.stats = pixels, crookedPaletteBGRA(pixels, palette), stats
+			result.indices, result.stats = pixels, stats
+			m := remainingMapping(stats.MapMin, stats.MapMax, options.AGC, remainingLegacyPalette(palette))
+			if edited && mapping.Color != nil {
+				m = *mapping.Color
+			}
+			result.bgra = remainingRaster(result.values, m)
 		}
 		postCrookedRenderReady(result)
 	}(gen, progressGen, deliveryEpoch)
@@ -1729,6 +1752,7 @@ func handleCrookedRenderReady() {
 		return
 	}
 	crookedState.indices, crookedState.bgra = result.indices, result.bgra
+	crookedState.displayValues = result.values
 	crookedState.imageWidth, crookedState.imageHeight, crookedState.stats = result.width, result.height, result.stats
 	crookedState.progress = 100
 	pSendMessageW.Call(crookedControlsUI.progress, PBM_SETPOS, 100, 0)
@@ -1831,6 +1855,7 @@ type crookedMapTransform struct {
 	scale, offsetX, offsetY float64
 	bounds                  geometrycore.Bounds
 	rect                    RECT
+	reverseX, reverseY      bool
 }
 
 func makeCrookedMapTransform(rect RECT, bounds geometrycore.Bounds) crookedMapTransform {
@@ -1844,16 +1869,30 @@ func makeCrookedMapTransform(rect RECT, bounds geometrycore.Bounds) crookedMapTr
 	}
 	scale := 0.88 * math.Min(width/dx, height/dy)
 	contentWidth, contentHeight := dx*scale, dy*scale
+	rx, ry := crookedDisplayReverse(false)
 	return crookedMapTransform{scale: scale, offsetX: float64(rect.Left) + (width-contentWidth)/2 - bounds.XMin*scale,
-		offsetY: float64(rect.Top) + (height-contentHeight)/2 + bounds.YMax*scale, bounds: bounds, rect: rect}
+		offsetY: float64(rect.Top) + (height-contentHeight)/2 + bounds.YMax*scale, bounds: bounds, rect: rect, reverseX: rx, reverseY: ry}
 }
 
 func (transform crookedMapTransform) toPixel(x, y float64) (int, int) {
+	if transform.reverseX {
+		x = transform.bounds.XMin + transform.bounds.XMax - x
+	}
+	if transform.reverseY {
+		y = transform.bounds.YMin + transform.bounds.YMax - y
+	}
 	return int(math.Round(transform.offsetX + x*transform.scale)), int(math.Round(transform.offsetY - y*transform.scale))
 }
 
 func (transform crookedMapTransform) toWorld(x, y int) (float64, float64) {
-	return (float64(x) - transform.offsetX) / transform.scale, (transform.offsetY - float64(y)) / transform.scale
+	a, b := (float64(x)-transform.offsetX)/transform.scale, (transform.offsetY-float64(y))/transform.scale
+	if transform.reverseX {
+		a = transform.bounds.XMin + transform.bounds.XMax - a
+	}
+	if transform.reverseY {
+		b = transform.bounds.YMin + transform.bounds.YMax - b
+	}
+	return a, b
 }
 
 func drawCrookedFrame(hdc uintptr, rect RECT, color uintptr) {
@@ -2001,6 +2040,7 @@ func drawCrookedProjectLine(hdc uintptr, transform crookedMapTransform, index in
 }
 
 func drawCrookedStaticScene(hdc uintptr) {
+	displayBeginPaint(crookedHwnd)
 	client := clientRect(crookedHwnd)
 	white, _, _ := pGetStockObject.Call(WHITE_BRUSH)
 	pFillRect.Call(hdc, uintptr(unsafe.Pointer(&client)), white)
@@ -2026,6 +2066,8 @@ func drawCrookedStaticScene(hdc uintptr) {
 	bounds := crookedMapViewBounds()
 	if bounds.HasXY {
 		transform := makeCrookedMapTransform(mapRect, bounds)
+		saved, _, _ := pSaveDC.Call(hdc)
+		pIntersectClipRect.Call(hdc, uintptr(mapRect.Left), uintptr(mapRect.Top), uintptr(mapRect.Right), uintptr(mapRect.Bottom))
 		for i := range crookedState.projectLines {
 			if i != crookedState.activeLine {
 				drawCrookedProjectLine(hdc, transform, i, rgbRef(148, 163, 184), 1)
@@ -2044,6 +2086,8 @@ func drawCrookedStaticScene(hdc uintptr) {
 			drawHomeText(hdc, hFont, rgbRef(71, 85, 105), fmt.Sprintf("X %.3f – %.3f    Y %.3f – %.3f", bounds.XMin, bounds.XMax, bounds.YMin, bounds.YMax),
 				RECT{Left: mapRect.Left + 6, Top: mapRect.Bottom - 22, Right: mapRect.Right - 6, Bottom: mapRect.Bottom - 3}, DT_RIGHT|DT_VCENTER|DT_SINGLELINE)
 		}
+		pRestoreDC.Call(hdc, saved)
+		crookedDrawDisplayMap(hdc, transform)
 	} else {
 		drawHomeText(hdc, hFont, rgbRef(100, 116, 139), "正在读取项目测线坐标…", mapRect, DT_CENTER|DT_VCENTER|DT_SINGLELINE)
 	}
@@ -2057,11 +2101,15 @@ func drawCrookedStaticScene(hdc uintptr) {
 		return
 	}
 	if len(crookedState.bgra) == crookedState.imageWidth*crookedState.imageHeight*4 && len(crookedState.bgra) > 0 {
+		rx, ry := crookedDisplayReverse(true)
+		pixels := remainingReverseRaster(rx, ry, crookedState.imageWidth, crookedState.imageHeight, crookedState.bgra)
 		bitmap := BITMAPINFO{Header: BITMAPINFOHEADER{Size: uint32(unsafe.Sizeof(BITMAPINFOHEADER{})), Width: int32(crookedState.imageWidth), Height: -int32(crookedState.imageHeight), Planes: 1, BitCount: 32, Compression: BI_RGB, SizeImage: uint32(len(crookedState.bgra))}}
 		pStretchDIBits.Call(hdc, uintptr(sectionRect.Left), uintptr(sectionRect.Top), uintptr(sectionRect.Right-sectionRect.Left), uintptr(sectionRect.Bottom-sectionRect.Top),
-			0, 0, uintptr(crookedState.imageWidth), uintptr(crookedState.imageHeight), uintptr(unsafe.Pointer(&crookedState.bgra[0])), uintptr(unsafe.Pointer(&bitmap)), DIB_RGB_COLORS, SRCCOPY)
+			0, 0, uintptr(crookedState.imageWidth), uintptr(crookedState.imageHeight), uintptr(unsafe.Pointer(&pixels[0])), uintptr(unsafe.Pointer(&bitmap)), DIB_RGB_COLORS, SRCCOPY)
 	}
-	drawCrookedAxes(hdc, sectionRect)
+	if !crookedDrawDisplaySection(hdc, sectionRect) {
+		drawCrookedAxes(hdc, sectionRect)
+	}
 }
 
 func paintCrookedTransientOverlays(hdc uintptr) {
@@ -2104,12 +2152,13 @@ func paintCrookedTransientOverlays(hdc uintptr) {
 	position := clampInt(crookedState.currentPosition, 0, len(geometry.TraceIndices)-1)
 	positions, _ := crookedAxisPositions(geometry, crookedState.axisMode)
 	axisStart, axisEnd := crookedVisibleAxisRange(positions)
+	rx, ry := crookedDisplayReverse(true)
 	if position < len(positions) && axisEnd > axisStart && positions[position] >= axisStart && positions[position] <= axisEnd {
-		x := int(section.Left) + int(math.Round((positions[position]-axisStart)/(axisEnd-axisStart)*float64(section.Right-section.Left)))
+		x := int(section.Left) + int(math.Round(reverseFraction((positions[position]-axisStart)/(axisEnd-axisStart), rx)*float64(section.Right-section.Left)))
 		drawHomeLine(hdc, x, int(section.Top), x, int(section.Bottom), rgbRef(220, 38, 38), 1)
 	}
 	if crookedState.sampleEnd > crookedState.sampleStart {
-		y := int(section.Top) + int(math.Round(float64(crookedState.currentSample-crookedState.sampleStart)/float64(crookedState.sampleEnd-crookedState.sampleStart)*float64(section.Bottom-section.Top)))
+		y := int(section.Top) + int(math.Round(reverseFraction(float64(crookedState.currentSample-crookedState.sampleStart)/float64(crookedState.sampleEnd-crookedState.sampleStart), ry)*float64(section.Bottom-section.Top)))
 		drawHomeLine(hdc, int(section.Left), y, int(section.Right), y, rgbRef(220, 38, 38), 1)
 	}
 }
@@ -2341,6 +2390,9 @@ func crookedSectionYForTime(timeMS float64) (int, bool) {
 	}
 	section := crookedSectionRect()
 	fraction := (timeMS - visible.StartMS) / (visible.EndMS - visible.StartMS)
+	if _, rev := crookedDisplayReverse(true); rev {
+		fraction = 1 - fraction
+	}
 	return int(section.Top) + int(math.Round(fraction*float64(section.Bottom-section.Top))), true
 }
 
@@ -2351,6 +2403,9 @@ func crookedTimeAtSectionY(y int) (float64, bool) {
 	}
 	section := crookedSectionRect()
 	fraction := float64(clampInt(y-int(section.Top), 0, int(section.Bottom-section.Top))) / float64(maxInt(1, int(section.Bottom-section.Top)))
+	if _, rev := crookedDisplayReverse(true); rev {
+		fraction = 1 - fraction
+	}
 	return visible.StartMS + fraction*(visible.EndMS-visible.StartMS), true
 }
 
@@ -2578,6 +2633,9 @@ func crookedPositionAtSectionX(x int) int {
 	positions, _ := crookedAxisPositions(geometry, crookedState.axisMode)
 	start, end := crookedVisibleAxisRange(positions)
 	fraction := float64(clampInt(x-int(rect.Left), 0, int(rect.Right-rect.Left))) / float64(maxInt(1, int(rect.Right-rect.Left)))
+	if rev, _ := crookedDisplayReverse(true); rev {
+		fraction = 1 - fraction
+	}
 	target := start + fraction*(end-start)
 	index := sort.Search(len(positions), func(i int) bool { return positions[i] >= target })
 	if index >= len(positions) {
@@ -2597,6 +2655,9 @@ func updateCrookedCursorFromSection(x, y int) {
 	rect := crookedSectionRect()
 	crookedState.currentPosition = crookedPositionAtSectionX(x)
 	fractionY := float64(clampInt(y-int(rect.Top), 0, int(rect.Bottom-rect.Top))) / float64(maxInt(1, int(rect.Bottom-rect.Top)))
+	if _, rev := crookedDisplayReverse(true); rev {
+		fractionY = 1 - fractionY
+	}
 	crookedState.currentSample = crookedState.sampleStart + int(math.Round(fractionY*float64(crookedState.sampleEnd-crookedState.sampleStart)))
 	if oldPosition == crookedState.currentPosition && oldSample == crookedState.currentSample {
 		return
@@ -2619,13 +2680,14 @@ func invalidateCrookedCursorState(position, sample int) {
 	section := crookedSectionRect()
 	positions, _ := crookedAxisPositions(geometry, crookedState.axisMode)
 	start, end := crookedVisibleAxisRange(positions)
+	rx, ry := crookedDisplayReverse(true)
 	if end > start && positions[position] >= start && positions[position] <= end {
-		x := int(section.Left) + int(math.Round((positions[position]-start)/(end-start)*float64(section.Right-section.Left)))
+		x := int(section.Left) + int(math.Round(reverseFraction((positions[position]-start)/(end-start), rx)*float64(section.Right-section.Left)))
 		r := RECT{Left: int32(x - 2), Top: section.Top, Right: int32(x + 3), Bottom: section.Bottom}
 		pInvalidateRect.Call(crookedHwnd, uintptr(unsafe.Pointer(&r)), 0)
 	}
 	if crookedState.sampleEnd > crookedState.sampleStart {
-		y := int(section.Top) + int(math.Round(float64(sample-crookedState.sampleStart)/float64(crookedState.sampleEnd-crookedState.sampleStart)*float64(section.Bottom-section.Top)))
+		y := int(section.Top) + int(math.Round(reverseFraction(float64(sample-crookedState.sampleStart)/float64(crookedState.sampleEnd-crookedState.sampleStart), ry)*float64(section.Bottom-section.Top)))
 		r := RECT{Left: section.Left, Top: int32(y - 2), Right: section.Right, Bottom: int32(y + 3)}
 		pInvalidateRect.Call(crookedHwnd, uintptr(unsafe.Pointer(&r)), 0)
 	}
@@ -2836,6 +2898,9 @@ func zoomCrookedAt(x int, wheelDelta int) {
 	}
 	rect := crookedSectionRect()
 	fraction := float64(clampInt(x-int(rect.Left), 0, int(rect.Right-rect.Left))) / float64(maxInt(1, int(rect.Right-rect.Left)))
+	if rev, _ := crookedDisplayReverse(true); rev {
+		fraction = 1 - fraction
+	}
 	span := crookedState.viewEnd - crookedState.viewStart
 	factor := 0.8
 	if wheelDelta < 0 {
@@ -3106,6 +3171,7 @@ func crookedWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 					saveCrookedDefaults()
 					if len(crookedState.indices) > 0 {
 						crookedState.bgra = crookedPaletteBGRA(crookedState.indices, crookedState.paletteIndex)
+						crookedRecolorDisplay()
 						updateCrookedStatus()
 						invalidateCrookedBase()
 					}
@@ -3180,6 +3246,12 @@ func crookedWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case WM_LBUTTONDBLCLK:
 		x, y := mousePoint(lParam)
+		if displaySurfaceClick(h, x, y, false) {
+			crookedState.mapZoomPending, crookedState.mapZoomDragging = false, false
+			crookedState.dragging = false
+			pReleaseCapture.Call()
+			return 0
+		}
 		if rectContains(crookedMapRect(), x, y) && !crookedState.rangeMode {
 			atomic.AddInt64(&crookedMapClickGen, 1)
 			crookedState.pendingMapClick = nil
@@ -3254,6 +3326,9 @@ func crookedWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				width := maxInt(1, int(crookedSectionRect().Right-crookedSectionRect().Left))
 				span := crookedState.dragViewEnd - crookedState.dragViewStart
 				shift := -float64(dx) / float64(width) * span
+				if rev, _ := crookedDisplayReverse(true); rev {
+					shift = -shift
+				}
 				start, end := crookedState.dragViewStart+shift, crookedState.dragViewEnd+shift
 				if start < 0 {
 					end -= start
@@ -3370,7 +3445,12 @@ func crookedWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		revokeOleSegyDropTarget(h)
 		pDestroyWindow.Call(h)
 		return 0
+	case 0x007B: // WM_CONTEXTMENU
+		if displayContextMenu(h, lParam) {
+			return 0
+		}
 	case WM_DESTROY:
+		displayCloseOwner(h)
 		atomic.AddInt64(&crookedMapClickGen, 1)
 		crookedState.pendingMapClick = nil
 		closePseudoWindowForProjectChange()

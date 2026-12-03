@@ -45,8 +45,6 @@ func ComputeTraceStats(samples []float64) TraceStats {
 	stats := TraceStats{SampleCount: len(samples)}
 	finite := make([]float64, 0, len(samples))
 	minimum, maximum := math.Inf(1), math.Inf(-1)
-	mean, m2 := 0.0, 0.0
-	rmsScale, rmsSSQ := 0.0, 1.0
 
 	for _, value := range samples {
 		if math.IsNaN(value) || math.IsInf(value, 0) {
@@ -68,24 +66,6 @@ func ComputeTraceStats(samples []float64) TraceStats {
 		if absolute > stats.PeakAbs {
 			stats.PeakAbs = absolute
 		}
-
-		// Welford's online update avoids the cancellation in E[x^2]-E[x]^2.
-		delta := value - mean
-		mean += delta / float64(stats.FiniteCount)
-		m2 += delta * (value - mean)
-
-		// A scaled sum of squares keeps RMS finite for a much wider range than
-		// directly accumulating value*value.
-		if absolute != 0 {
-			if rmsScale < absolute {
-				ratio := rmsScale / absolute
-				rmsSSQ = 1 + rmsSSQ*ratio*ratio
-				rmsScale = absolute
-			} else {
-				ratio := absolute / rmsScale
-				rmsSSQ += ratio * ratio
-			}
-		}
 	}
 
 	if stats.SampleCount > 0 {
@@ -102,19 +82,37 @@ func ComputeTraceStats(samples []float64) TraceStats {
 		return stats
 	}
 
-	stats.Min, stats.Max, stats.Mean = minimum, maximum, mean
-	if rmsScale == 0 {
-		stats.RMS = 0
-	} else {
-		stats.RMS = rmsScale * math.Sqrt(rmsSSQ/float64(stats.FiniteCount))
+	stats.Min, stats.Max = minimum, maximum
+	if stats.PeakAbs != 0 {
+		// Welford differences and squared amplitudes can overflow despite
+		// finite inputs and representable final mean/RMS/stddev. Move into
+		// an exact power-of-two scale first; center the Welford recurrence on
+		// the first value so nearby high-amplitude samples are distinguishable.
+		_, exp := math.Frexp(stats.PeakAbs)
+		anchor := math.Ldexp(finite[0], -exp)
+		mean, m2, sq, sum, correction := 0.0, 0.0, 0.0, 0.0, 0.0
+		for i, value := range finite {
+			x := math.Ldexp(value, -exp)
+			sq += x * x
+			// Compensated sum for the reported mean preserves a small value
+			// when large positive and negative amplitudes cancel out.
+			next := sum + x
+			if math.Abs(sum) >= math.Abs(x) {
+				correction += (sum - next) + x
+			} else {
+				correction += (x - next) + sum
+			}
+			sum = next
+			centered := x - anchor
+			delta := centered - mean
+			mean += delta / float64(i+1)
+			m2 += delta * (centered - mean)
+		}
+		count, peak := float64(len(finite)), math.Ldexp(stats.PeakAbs, -exp)
+		stats.Mean = math.Ldexp(max(-peak, min(peak, (sum+correction)/count)), exp)
+		stats.RMS = math.Ldexp(min(peak, math.Sqrt(sq/count)), exp)
+		stats.StdDev = math.Ldexp(min(peak, math.Sqrt(max(0, m2/count))), exp)
 	}
-	variance := m2 / float64(stats.FiniteCount)
-	// Rounding can make an otherwise zero population variance slightly
-	// negative; do not turn that harmless error into a NaN result.
-	if variance < 0 && variance > -1e-15*math.Max(1, mean*mean) {
-		variance = 0
-	}
-	stats.StdDev = math.Sqrt(variance)
 
 	sort.Float64s(finite)
 	stats.P01 = percentileSorted(finite, 1)
@@ -155,5 +153,11 @@ func percentileSorted(sortedValues []float64, percent float64) float64 {
 		return sortedValues[lower]
 	}
 	fraction := position - float64(lower)
-	return sortedValues[lower] + fraction*(sortedValues[upper]-sortedValues[lower])
+	a, b := sortedValues[lower], sortedValues[upper]
+	if span := b - a; !math.IsInf(span, 1) {
+		return a + fraction*span
+	}
+	// The span only overflows across opposite-signed finite endpoints. The
+	// weighted endpoint sum remains finite and requires no out-of-range span.
+	return (1-fraction)*a + fraction*b
 }

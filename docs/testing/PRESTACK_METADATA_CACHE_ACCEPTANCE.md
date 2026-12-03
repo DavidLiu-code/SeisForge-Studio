@@ -2,7 +2,7 @@
 
 ## Scope and rollback
 
-- Worktree: `Limage_v1.8.7_src_pidx`, branch `prestack-pidx`.
+- Development branch: `prestack-pidx`.
 - Compare acceptance boundary: `e4acd24` (parent `ad9aff9`). See
   [Compare development gate](PRESTACK_COMPARE_ACCEPTANCE.md).
 - Cache implementation, A/B integration and tests form the next independent
@@ -70,8 +70,7 @@ and no C compiler configured). Tests are native Windows, not cross-compile-only.
 
 ## Real SEG-Y metadata smoke: PASS (read-only, not GUI)
 
-Explicitly set `SEISFORGE_PRESTACK_REAL_SEGY` to the user-provided
-`E:\地震局宋专家\tjd-shot11-38_common_offset_binned20m_full.sgy` and ran:
+Set `SEISFORGE_PRESTACK_REAL_SEGY` to an authorized local input and ran:
 
 ```powershell
 go test ./internal/prestack -run '^TestMetadataCacheRealSourceSmoke$' -count=1 -v

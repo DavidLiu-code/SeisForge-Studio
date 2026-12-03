@@ -1,10 +1,11 @@
 package segy
 
 import (
+	"context"
 	"crypto/sha256"
-	"encoding/gob"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -59,11 +60,10 @@ type geometryCacheFile struct {
 const geometryCacheMagic = "LIMAGE-GEOMETRY-INDEX"
 const geometryCacheVersion = 1
 
-// geometryMemoryCache makes an index immediately reusable inside the same
-// Limage process while its persistent .lidx file is being serialized in the
-// background. This keeps the fast regular-grid path non-blocking without
-// making a second A/B/体 request rebuild the same index.
-var geometryMemoryCache sync.Map // cache path -> *GeometryIndex
+// Bound retained indexes while still immediately reusing a completed index
+// before its persistent .lidx file has finished serializing in the background.
+// Eviction only drops this process cache's reference, not an active consumer's.
+var geometryMemoryCache = newGeometryMemoryCache(8, 128<<20)
 
 func traceI32(b []byte, e Endian) int32 {
 	return int32(u32(b, e))
@@ -85,51 +85,48 @@ func geometryCachePath(path string, st os.FileInfo, inlineByte, crosslineByte in
 }
 
 func loadGeometryCache(path string, st os.FileInfo, inlineByte, crosslineByte int) (*GeometryIndex, string, bool) {
+	idx, cp, ok, _ := loadGeometryCacheContext(context.Background(), path, st, inlineByte, crosslineByte)
+	if ok && cp != "" {
+		geometryMemoryCache.Store(cp, idx)
+	}
+	return idx, cp, ok
+}
+
+func loadGeometryCacheContext(ctx context.Context, path string, st os.FileInfo, inlineByte, crosslineByte int) (*GeometryIndex, string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", false, err
+	}
 	cp, err := geometryCachePath(path, st, inlineByte, crosslineByte)
 	if err != nil {
-		return nil, "", false
+		return nil, "", false, ctx.Err()
 	}
 	if v, ok := geometryMemoryCache.Load(cp); ok {
 		if idx, ok2 := v.(*GeometryIndex); ok2 && idx != nil && idx.FileSize == st.Size() && idx.ModTimeUnixNano == st.ModTime().UnixNano() && idx.InlineByte == inlineByte && idx.CrosslineByte == crosslineByte {
 			idx.prepare()
-			return idx, cp, true
+			return idx, cp, true, ctx.Err()
 		}
 	}
 	f, err := os.Open(cp)
 	if err != nil {
-		return nil, cp, false
+		return nil, cp, false, ctx.Err()
 	}
 	defer f.Close()
 	var c geometryCacheFile
-	if err := gob.NewDecoder(f).Decode(&c); err != nil || c.Magic != geometryCacheMagic || c.Version != geometryCacheVersion {
-		return nil, cp, false
+	if err := decodeGeometryCacheContext(ctx, f, &c); err != nil || c.Magic != geometryCacheMagic || c.Version != geometryCacheVersion {
+		return nil, cp, false, ctx.Err()
 	}
 	idx := c.Index
 	if idx.FileSize != st.Size() || idx.ModTimeUnixNano != st.ModTime().UnixNano() || idx.TraceCount <= 0 || idx.InlineByte != inlineByte || idx.CrosslineByte != crosslineByte {
-		return nil, cp, false
+		return nil, cp, false, ctx.Err()
 	}
-	idx.prepare()
-	geometryMemoryCache.Store(cp, &idx)
-	return &idx, cp, true
+	if err := idx.prepareContext(ctx); err != nil {
+		return nil, cp, false, err
+	}
+	return &idx, cp, true, ctx.Err()
 }
 
 func saveGeometryCache(cp string, idx *GeometryIndex) {
-	if cp == "" || idx == nil {
-		return
-	}
-	geometryMemoryCache.Store(cp, idx)
-	tmp := cp + ".tmp"
-	f, err := os.Create(tmp)
-	if err != nil {
-		return
-	}
-	encErr := gob.NewEncoder(f).Encode(geometryCacheFile{Magic: geometryCacheMagic, Version: geometryCacheVersion, Index: *idx})
-	closeErr := f.Close()
-	if encErr != nil || closeErr != nil {
-		_ = os.Remove(tmp)
-		return
-	}
-	_ = os.Rename(tmp, cp)
+	_ = saveGeometryCacheContext(context.Background(), cp, idx)
 }
 
 // readGeometryPair reads only the two requested 4-byte geometry words from a
@@ -163,12 +160,19 @@ func (s *File) readGeometryPair(trace int64, inlineByte, crosslineByte int, read
 // missing-bin, prestack and exotic-order volumes simply return ok=false and
 // fall back to the exhaustive scanner below.
 func (s *File) tryBuildRegularGeometry(inlineByte, crosslineByte int, progress func(done, total int)) (*GeometryIndex, int, bool, error) {
+	return s.tryBuildRegularGeometryContext(context.Background(), inlineByte, crosslineByte, progress)
+}
+
+func (s *File) tryBuildRegularGeometryContext(ctx context.Context, inlineByte, crosslineByte int, progress func(done, total int)) (*GeometryIndex, int, bool, error) {
 	n := s.Info.TraceCount
 	if n < 4 {
 		return nil, 0, false, nil
 	}
 	reads := 0
 	read := func(tr int64) (int32, int32, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
+		}
 		return s.readGeometryPair(tr, inlineByte, crosslineByte, &reads)
 	}
 	il0, xl0, err := read(0)
@@ -366,6 +370,9 @@ func (s *File) tryBuildRegularGeometry(inlineByte, crosslineByte int, progress f
 	if progress != nil {
 		progress(1, 1)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, reads, false, err
+	}
 
 	// Build the same public index shape as the exhaustive path, but entirely
 	// from arithmetic rather than disk I/O. This preserves all existing callers.
@@ -373,33 +380,57 @@ func (s *File) tryBuildRegularGeometry(inlineByte, crosslineByte int, progress f
 	xlVals := make([]int32, 0, lineLen)
 	if fastIsXL {
 		for r := int64(0); r < nLines; r++ {
+			if err := ctx.Err(); err != nil {
+				return nil, reads, false, err
+			}
 			ilVals = append(ilVals, slow0+int32(r)*slowStep)
 		}
 		for c := int64(0); c < lineLen; c++ {
+			if err := ctx.Err(); err != nil {
+				return nil, reads, false, err
+			}
 			xlVals = append(xlVals, fast0+int32(c)*fastStep)
 		}
 	} else {
 		for c := int64(0); c < lineLen; c++ {
+			if err := ctx.Err(); err != nil {
+				return nil, reads, false, err
+			}
 			ilVals = append(ilVals, fast0+int32(c)*fastStep)
 		}
 		for r := int64(0); r < nLines; r++ {
+			if err := ctx.Err(); err != nil {
+				return nil, reads, false, err
+			}
 			xlVals = append(xlVals, slow0+int32(r)*slowStep)
 		}
 	}
 	sort.Slice(ilVals, func(i, j int) bool { return ilVals[i] < ilVals[j] })
 	sort.Slice(xlVals, func(i, j int) bool { return xlVals[i] < xlVals[j] })
+	if err := ctx.Err(); err != nil {
+		return nil, reads, false, err
+	}
 	ilRank := make(map[int32]int32, len(ilVals))
 	for i, v := range ilVals {
+		if err := ctx.Err(); err != nil {
+			return nil, reads, false, err
+		}
 		ilRank[v] = int32(i)
 	}
 	xlRank := make(map[int32]int32, len(xlVals))
 	for i, v := range xlVals {
+		if err := ctx.Err(); err != nil {
+			return nil, reads, false, err
+		}
 		xlRank[v] = int32(i)
 	}
 	traces := make([]int64, int(n))
 	rows := make([]int32, int(n))
 	cols := make([]int32, int(n))
 	for tr := int64(0); tr < n; tr++ {
+		if err := ctx.Err(); err != nil {
+			return nil, reads, false, err
+		}
 		il, xl := predict(tr)
 		traces[tr] = tr
 		rows[tr] = ilRank[il]
@@ -412,7 +443,9 @@ func (s *File) tryBuildRegularGeometry(inlineByte, crosslineByte int, progress f
 	if st != nil {
 		idx.ModTimeUnixNano = st.ModTime().UnixNano()
 	}
-	idx.prepare()
+	if err := idx.prepareContext(ctx); err != nil {
+		return nil, reads, false, err
+	}
 	return idx, reads, true, nil
 }
 
@@ -427,6 +460,35 @@ func (s *File) BuildGeometryIndexCached(inlineByte, crosslineByte, workers int) 
 // the Limage workspace on first load. Header parsing is always multi-threaded;
 // progress callbacks may be invoked from worker goroutines.
 func (s *File) BuildGeometryIndexCachedProgress(inlineByte, crosslineByte, workers int, progress func(done, total int)) (*GeometryIndex, GeometryBuildStats, error) {
+	return s.BuildGeometryIndexCachedContextProgress(context.Background(), inlineByte, crosslineByte, workers, progress)
+}
+
+// BuildGeometryIndexCachedContextProgress adds cancellation for Compare-owned
+// readers. A canceled build joins all scanner workers before returning and
+// never publishes a partial geometry index or cache file.
+func (s *File) BuildGeometryIndexCachedContextProgress(ctx context.Context, inlineByte, crosslineByte, workers int, progress func(done, total int)) (*GeometryIndex, GeometryBuildStats, error) {
+	return s.buildGeometryIndexCachedContextProgress(ctx, inlineByte, crosslineByte, workers, progress, false)
+}
+
+// BuildPoststackSectionGeometryIndexContextProgress accepts measured line and
+// one-point sections, without changing the legacy volume acceptance or cache.
+func (s *File) BuildPoststackSectionGeometryIndexContextProgress(ctx context.Context, inlineByte, crosslineByte, workers int, progress func(done, total int)) (*GeometryIndex, GeometryBuildStats, error) {
+	if inlineByte < 1 || inlineByte > 237 || crosslineByte < 1 || crosslineByte > 237 || inlineByte == crosslineByte {
+		return nil, GeometryBuildStats{}, errors.New("IL/XL require different 1-based 32-bit header positions in 1..237")
+	}
+	return s.buildGeometryIndexCachedContextProgress(ctx, inlineByte, crosslineByte, workers, progress, true)
+}
+
+func (s *File) buildGeometryIndexCachedContextProgress(ctx context.Context, inlineByte, crosslineByte, workers int, progress func(done, total int), allowSection bool) (*GeometryIndex, GeometryBuildStats, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, GeometryBuildStats{}, err
+	}
+	if s == nil || s.f == nil {
+		return nil, GeometryBuildStats{}, errors.New("nil SEG-Y file")
+	}
 	start := time.Now()
 	if inlineByte <= 0 {
 		inlineByte = 189
@@ -441,9 +503,17 @@ func (s *File) BuildGeometryIndexCachedProgress(inlineByte, crosslineByte, worke
 	if err != nil {
 		return nil, GeometryBuildStats{}, err
 	}
-	if idx, cp, ok := loadGeometryCache(s.Info.Path, st, inlineByte, crosslineByte); ok {
+	if idx, cp, ok, err := loadGeometryCacheContext(ctx, s.Info.Path, st, inlineByte, crosslineByte); err != nil {
+		return nil, GeometryBuildStats{}, err
+	} else if ok {
 		if progress != nil {
 			progress(1, 1)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, GeometryBuildStats{}, err
+		}
+		if cp != "" {
+			geometryMemoryCache.Store(cp, idx)
 		}
 		return idx, GeometryBuildStats{FromCache: true, CachePath: cp, Duration: time.Since(start)}, nil
 	}
@@ -451,14 +521,26 @@ func (s *File) BuildGeometryIndexCachedProgress(inlineByte, crosslineByte, worke
 	// First try the O(100-header) regular-grid inference. This is the key
 	// large-volume path: a conventional ordered post-stack cube should never
 	// require a full trace-header scan merely to show its first Inline.
-	if idx, reads, ok, ferr := s.tryBuildRegularGeometry(inlineByte, crosslineByte, progress); ferr != nil {
+	if idx, reads, ok, ferr := s.tryBuildRegularGeometryContext(ctx, inlineByte, crosslineByte, progress); ferr != nil {
 		return nil, GeometryBuildStats{}, ferr
 	} else if ok {
 		// Reuse immediately in-process; persist in the background so cache
 		// serialization never blocks first paint.
-		geometryMemoryCache.Store(cp, idx)
-		go saveGeometryCache(cp, idx)
+		if err := ctx.Err(); err != nil {
+			return nil, GeometryBuildStats{}, err
+		}
+		if ctx.Done() == nil {
+			if cp != "" {
+				geometryMemoryCache.Store(cp, idx)
+			}
+			go saveGeometryCache(cp, idx)
+		} else if err := saveGeometryCacheContext(ctx, cp, idx); err != nil {
+			return nil, GeometryBuildStats{}, err
+		}
 		return idx, GeometryBuildStats{FromCache: false, CachePath: cp, Duration: time.Since(start), Workers: 1, FastRegular: true, HeaderReads: reads}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, GeometryBuildStats{}, err
 	}
 	if workers <= 0 {
 		workers = runtime.NumCPU()
@@ -481,7 +563,7 @@ func (s *File) BuildGeometryIndexCachedProgress(inlineByte, crosslineByte, worke
 	var doneHeaders int64
 	var lastPct int64 = -1
 	report := func() {
-		if progress == nil || n <= 0 {
+		if progress == nil || n <= 0 || ctx.Err() != nil {
 			return
 		}
 		d := atomic.AddInt64(&doneHeaders, 1)
@@ -503,6 +585,9 @@ func (s *File) BuildGeometryIndexCachedProgress(inlineByte, crosslineByte, worke
 			defer wg.Done()
 			hdr := make([]byte, 240)
 			for tr := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
 				off := s.Info.DataStart + int64(tr)*s.Info.TraceBytes
 				if _, err := s.f.ReadAt(hdr, off); err != nil {
 					report()
@@ -527,10 +612,19 @@ func (s *File) BuildGeometryIndexCachedProgress(inlineByte, crosslineByte, worke
 		}()
 	}
 	for tr := 0; tr < n; tr++ {
-		jobs <- tr
+		select {
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return nil, GeometryBuildStats{}, ctx.Err()
+		case jobs <- tr:
+		}
 	}
 	close(jobs)
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, GeometryBuildStats{}, err
+	}
 	if firstErr != nil {
 		return nil, GeometryBuildStats{}, firstErr
 	}
@@ -541,6 +635,9 @@ func (s *File) BuildGeometryIndexCachedProgress(inlineByte, crosslineByte, worke
 	duplicates := int64(0)
 	validCount := int64(0)
 	for tr := 0; tr < n; tr++ {
+		if err := ctx.Err(); err != nil {
+			return nil, GeometryBuildStats{}, err
+		}
 		if !valid[tr] {
 			continue
 		}
@@ -555,25 +652,41 @@ func (s *File) BuildGeometryIndexCachedProgress(inlineByte, crosslineByte, worke
 		}
 		validCount++
 	}
-	if validCount < 4 || len(ilSet) < 2 || len(xlSet) < 2 {
+	section := validCount < 4 || len(ilSet) < 2 || len(xlSet) < 2
+	if validCount == 0 || (section && !allowSection) {
 		return nil, GeometryBuildStats{}, fmt.Errorf("no usable 3-D post-stack geometry found at trace-header bytes %d/%d", inlineByte, crosslineByte)
 	}
 	ilVals := make([]int32, 0, len(ilSet))
 	for v := range ilSet {
+		if err := ctx.Err(); err != nil {
+			return nil, GeometryBuildStats{}, err
+		}
 		ilVals = append(ilVals, v)
 	}
 	xlVals := make([]int32, 0, len(xlSet))
 	for v := range xlSet {
+		if err := ctx.Err(); err != nil {
+			return nil, GeometryBuildStats{}, err
+		}
 		xlVals = append(xlVals, v)
 	}
 	sort.Slice(ilVals, func(i, j int) bool { return ilVals[i] < ilVals[j] })
 	sort.Slice(xlVals, func(i, j int) bool { return xlVals[i] < xlVals[j] })
+	if err := ctx.Err(); err != nil {
+		return nil, GeometryBuildStats{}, err
+	}
 	ilRank := make(map[int32]int32, len(ilVals))
 	xlRank := make(map[int32]int32, len(xlVals))
 	for i, v := range ilVals {
+		if err := ctx.Err(); err != nil {
+			return nil, GeometryBuildStats{}, err
+		}
 		ilRank[v] = int32(i)
 	}
 	for i, v := range xlVals {
+		if err := ctx.Err(); err != nil {
+			return nil, GeometryBuildStats{}, err
+		}
 		xlRank[v] = int32(i)
 	}
 
@@ -581,6 +694,9 @@ func (s *File) BuildGeometryIndexCachedProgress(inlineByte, crosslineByte, worke
 	rows := make([]int32, 0, validCount)
 	cols := make([]int32, 0, validCount)
 	for tr := 0; tr < n; tr++ {
+		if err := ctx.Err(); err != nil {
+			return nil, GeometryBuildStats{}, err
+		}
 		if !valid[tr] {
 			continue
 		}
@@ -597,17 +713,34 @@ func (s *File) BuildGeometryIndexCachedProgress(inlineByte, crosslineByte, worke
 		// Post-stack volumes should have roughly one trace per IL/XL bin.
 		Poststack: duplicateRatio <= 0.10, prepOnce: &sync.Once{},
 	}
-	idx.prepare()
-	saveGeometryCache(cp, idx)
+	if err := idx.prepareContext(ctx); err != nil {
+		return nil, GeometryBuildStats{}, err
+	}
 	if progress != nil {
 		progress(n, n)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, GeometryBuildStats{}, err
+	}
+	if !section {
+		if err := saveGeometryCacheContext(ctx, cp, idx); err != nil {
+			return nil, GeometryBuildStats{}, err
+		}
+	} else {
+		cp = ""
 	}
 	return idx, GeometryBuildStats{FromCache: false, CachePath: cp, Duration: time.Since(start), Workers: workers}, nil
 }
 
 func (g *GeometryIndex) prepare() {
+	_ = g.prepareContext(context.Background())
+}
+
+// A canceled unpublished index is discarded by the builder. Existing cached
+// indexes have already completed their once and are not modified by a new job.
+func (g *GeometryIndex) prepareContext(ctx context.Context) error {
 	if g == nil {
-		return
+		return ctx.Err()
 	}
 	if g.prepOnce == nil {
 		// Gob omits unexported fields, so cached indexes need a fresh guard.
@@ -625,9 +758,15 @@ func (g *GeometryIndex) prepare() {
 		}
 		grid := make([]int32, int(cells64))
 		for i := range grid {
+			if i%4096 == 0 && ctx.Err() != nil {
+				return
+			}
 			grid[i] = -1
 		}
 		for i := range g.TraceNumbers {
+			if i%4096 == 0 && ctx.Err() != nil {
+				return
+			}
 			r, c := int(g.RowOfTrace[i]), int(g.ColOfTrace[i])
 			if r < 0 || r >= rows || c < 0 || c >= cols {
 				continue
@@ -639,6 +778,7 @@ func (g *GeometryIndex) prepare() {
 		}
 		g.denseGrid = grid
 	})
+	return ctx.Err()
 }
 
 func (g *GeometryIndex) Rows() int { return len(g.InlineValues) }
@@ -732,6 +872,16 @@ func nearestRank(vals []int32, target float64) int {
 // RasterizeTimeSlice maps trace-domain values onto an Inline/Crossline image.
 // Missing bins are marked false in mask; the caller can render them as white.
 func (g *GeometryIndex) RasterizeTimeSlice(values []float32, width, height int, bounds SliceBounds) ([]float32, []bool, error) {
+	return g.rasterizeTimeSlice(values, width, height, bounds, false)
+}
+
+// RasterizeTimeSliceDisplay is the mask-preserving form used in the editable
+// display path. A non-finite sample never contributes to a plotted pixel.
+func (g *GeometryIndex) RasterizeTimeSliceDisplay(values []float32, width, height int, bounds SliceBounds) ([]float32, []bool, error) {
+	return g.rasterizeTimeSlice(values, width, height, bounds, true)
+}
+
+func (g *GeometryIndex) rasterizeTimeSlice(values []float32, width, height int, bounds SliceBounds, keepInvalid bool) ([]float32, []bool, error) {
 	if g == nil || len(values) != len(g.TraceNumbers) {
 		return nil, nil, errors.New("time-slice values do not match geometry index")
 	}
@@ -767,6 +917,9 @@ func (g *GeometryIndex) RasterizeTimeSlice(values []float32, width, height int, 
 				}
 				ti := g.denseGrid[r*cols+c]
 				if ti >= 0 && int(ti) < len(values) {
+					if keepInvalid && (math.IsNaN(float64(values[ti])) || math.IsInf(float64(values[ti]), 0)) {
+						continue
+					}
 					k := y*width + x
 					out[k] = values[ti]
 					mask[k] = true
@@ -782,6 +935,9 @@ func (g *GeometryIndex) RasterizeTimeSlice(values []float32, width, height int, 
 	denIL := float64(bounds.InlineMax - bounds.InlineMin)
 	denXL := float64(bounds.CrosslineMax - bounds.CrosslineMin)
 	for i := range g.TraceNumbers {
+		if keepInvalid && (math.IsNaN(float64(values[i])) || math.IsInf(float64(values[i]), 0)) {
+			continue
+		}
 		il := g.InlineValues[g.RowOfTrace[i]]
 		xl := g.CrosslineValues[g.ColOfTrace[i]]
 		if il < bounds.InlineMin || il > bounds.InlineMax || xl < bounds.CrosslineMin || xl > bounds.CrosslineMax {
@@ -810,6 +966,17 @@ func (g *GeometryIndex) RasterizeTimeSlice(values []float32, width, height int, 
 // Inline and orders by Crossline; axis=1 selects a Crossline and orders by
 // Inline. The returned coordinate is the actual nearest line present.
 func (g *GeometryIndex) LineTraceNumbers(axis int, target int32) ([]int64, []int32, int32, error) {
+	return g.lineTraceNumbers(axis, target, false)
+}
+
+// NumericLineTraceNumbers returns every physical trace on the selected line,
+// including distinct traces at repeated geometry coordinates. Rendering can
+// use one representative per bin; processing and numeric export cannot.
+func (g *GeometryIndex) NumericLineTraceNumbers(axis int, target int32) ([]int64, []int32, int32, error) {
+	return g.lineTraceNumbers(axis, target, true)
+}
+
+func (g *GeometryIndex) lineTraceNumbers(axis int, target int32, keepDuplicates bool) ([]int64, []int32, int32, error) {
 	if g == nil || len(g.TraceNumbers) == 0 {
 		return nil, nil, 0, errors.New("empty geometry index")
 	}
@@ -840,7 +1007,7 @@ func (g *GeometryIndex) LineTraceNumbers(axis int, target int32) ([]int64, []int
 	// Dense-grid fast path: avoid scanning millions of geometry entries every
 	// time the user steps to a neighboring Inline/Crossline.
 	rowsN, colsN := g.Rows(), g.Cols()
-	if len(g.denseGrid) == rowsN*colsN && rowsN > 0 && colsN > 0 {
+	if (!keepDuplicates || g.DuplicateCount == 0) && len(g.denseGrid) == rowsN*colsN && rowsN > 0 && colsN > 0 {
 		if axis == 0 {
 			traces := make([]int64, 0, colsN)
 			coords := make([]int32, 0, colsN)
@@ -891,7 +1058,7 @@ func (g *GeometryIndex) LineTraceNumbers(axis int, target int32) ([]int64, []int
 	if len(items) == 0 {
 		return nil, nil, actual, errors.New("selected geometry line contains no traces")
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].coord < items[j].coord })
+	sort.SliceStable(items, func(i, j int) bool { return items[i].coord < items[j].coord })
 	traces := make([]int64, len(items))
 	coords := make([]int32, len(items))
 	for i, it := range items {

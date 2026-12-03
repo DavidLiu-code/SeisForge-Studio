@@ -14,7 +14,11 @@ import (
 
 var metadataGetFinalPathName = syscall.NewLazyDLL("kernel32.dll").NewProc("GetFinalPathNameByHandleW")
 
-func metadataCanonicalPath(file *os.File, _ string) (string, error) {
+func metadataCanonicalPath(reader fileReader, _ string) (string, error) {
+	file, ok := reader.(*os.File)
+	if !ok {
+		return "", fmt.Errorf("%w: metadata path requires a native SEG-Y file", ErrSourceChanged)
+	}
 	// Resolve the already-open file's final path without requiring directory
 	// enumeration rights on every ancestor (filepath.EvalSymlinks does so on
 	// Windows to normalize case). No extra handle or amplitude read is needed.

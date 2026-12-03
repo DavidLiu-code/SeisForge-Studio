@@ -418,6 +418,10 @@ func (s *File) renderColumnsSparse(o RenderOptions, traceForX func(x int) int64,
 				for y, sample := range sampleForY {
 					value := trace[sample]
 					if math.IsNaN(value) || math.IsInf(value, 0) {
+						if o.KeepInvalid {
+							values[y*o.Width+x] = math.NaN()
+							continue
+						}
 						value = 0
 					}
 					values[y*o.Width+x] = value
@@ -511,6 +515,10 @@ func (s *File) renderInterpolatedPositionsSparse(traceIndices []int64, positions
 					rightValue := right[y0]*(1-fractionY) + right[y1]*fractionY
 					value := leftValue*(1-column.Fraction) + rightValue*column.Fraction
 					if math.IsNaN(value) || math.IsInf(value, 0) {
+						if o.KeepInvalid {
+							values[y*o.Width+x] = math.NaN()
+							continue
+						}
 						value = 0
 					}
 					values[y*o.Width+x] = value

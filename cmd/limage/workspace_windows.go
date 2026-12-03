@@ -310,10 +310,14 @@ func setComparePathDirect(which int, path string) bool {
 	if compareHwnd == 0 || path == "" || !validateSegyForDrop(path, compareHwnd) {
 		return false
 	}
+	cancelCadzowTask()
+	cancelPoststackCompareExport()
 	if which == 0 {
-		compareAPath = path
+		invalidatePoststackViewFilterB()
+		setCompareAForNewLoad(path)
 		compareBPath = ""
 		compareBVisible = false
+		compareWorkspaceActive = false
 		compareShowDiff = false
 		compareZoomToggleValid = false
 		if cc.compare != 0 {
@@ -328,8 +332,10 @@ func setComparePathDirect(which int, path string) bool {
 			message(compareHwnd, "拖放 SEG-Y", "A 与 B 不能使用同一个文件。", MB_OK|MB_ICONINFORMATION)
 			return false
 		}
+		invalidatePoststackViewFilterB()
 		compareBPath = path
 		compareBVisible = true
+		compareWorkspaceActive = true
 		compareZoomToggleValid = false
 		if cc.compare != 0 {
 			pSendMessageW.Call(cc.compare, BM_SETCHECK, BST_CHECKED, 0)
@@ -341,6 +347,13 @@ func setComparePathDirect(which int, path string) bool {
 	layoutComparePathLabels()
 	compareAutoGeom = false
 	invalidateCompareTimeData()
+	if which == 0 {
+		releaseGeneratedPoststackResults()
+	} else {
+		retirePoststackPreviewsExcept(nil)
+		refreshPoststackResultChoices()
+		refreshPoststackOutputPreview()
+	}
 	updateCompareWelcomeState()
 	if compareAPath != "" {
 		startAutoDetectGeometry()
@@ -535,12 +548,18 @@ func handleWorkspaceDropPaths(paths []string, targetMode int) {
 }
 
 func compareWorkspaceHandles() []uintptr {
+	handles := compareSectionHandles()
+	for _, c := range compareToolbarControls() {
+		handles = append(handles, c.hwnd)
+	}
+	return handles
+}
+
+func compareSectionHandles() []uintptr {
 	return []uintptr{
-		cc.open, cc.save, cc.palette, cc.fixed, cc.mark, cc.data, cc.params, cc.zoom, cc.origin,
-		cc.mail, cc.update, cc.about, cc.compare, cc.diff, cc.volume, cc.spectrum, cc.export, cc.traceInspect,
-		cc.aLabel, cc.bLabel, cc.modeLabel, cc.mode, cc.slider, cc.timeEdit, cc.prev, cc.next, cc.timeUnit,
-		cc.refresh, cc.close, cc.status, cc.ilLabel, cc.xlLabel, cc.ilByte, cc.xlByte,
-		cc.autoGeom, cc.swapGeom, cc.crosshair, cc.rectTool, cc.ellipseTool, cc.lineTool, cc.clearAnn,
+		cc.modeLabel, cc.mode, cc.slider, cc.timeEdit, cc.prev, cc.next, cc.timeUnit,
+		cc.refresh, cc.close, cc.status, cc.notice, cc.coordinates,
+		cc.autoGeom, cc.crosshair, cc.rectTool, cc.ellipseTool, cc.lineTool, cc.clearAnn,
 	}
 }
 
@@ -561,9 +580,12 @@ func updateCompareWelcomeState() {
 		return
 	}
 	welcome := compareAPath == ""
-	setControlsVisible(compareWorkspaceHandles(), !welcome)
 	if welcome {
-		setCompareTraceInspectMode(false)
+		cc.toolbar.popTooltip()
+		compareNoticeVisible = false
+		setText(cc.coordinates, "当前坐标：—")
+		setControlsVisible(compareWorkspaceHandles(), false)
+		setPoststackCompareTool(poststackToolIdle)
 		loadHomeState()
 		startHomeHover = -1
 		startHomePressed = -1
@@ -573,6 +595,7 @@ func updateCompareWelcomeState() {
 			pShowWindow.Call(cc.progress, SW_HIDE)
 		}
 	} else {
+		setControlsVisible(compareSectionHandles(), true)
 		showTimeControls(true)
 		layoutComparePathLabels()
 		layoutCompareStatusProgress()

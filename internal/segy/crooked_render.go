@@ -10,6 +10,9 @@ import (
 // uniformly spaced. positions must be finite and monotonically increasing;
 // positionStart/End select the visible coordinate window.
 func (s *File) RenderTracePositions(traceIndices []int64, positions []float64, positionStart, positionEnd float64, o RenderOptions) ([]byte, RenderStats, error) {
+	if err := s.checkAmplitudeFormat(); err != nil {
+		return nil, RenderStats{}, err
+	}
 	if o.Width < 2 || o.Height < 2 {
 		return nil, RenderStats{}, errors.New("invalid image dimensions")
 	}
@@ -101,6 +104,9 @@ func (s *File) RenderTracePositions(traceIndices []int64, positions []float64, p
 	if o.ReadStrategy == ReadStrategySparseMapped || o.ReadStrategy == ReadStrategySparseCoalesced {
 		defer releaseSparseFloat64(values)
 	}
+	if o.CaptureDisplayValues != nil {
+		o.CaptureDisplayValues(values)
+	}
 	pixels, lo, hi := mapRenderValues(values, observedMin, observedMax, o)
 	stats := RenderStats{ObservedMin: observedMin, ObservedMax: observedMax, MapMin: lo, MapMax: hi, TraceStart: traceIndices[visibleStart], TraceEnd: traceIndices[visibleEnd], TraceStep: 1, SampleStart: sm0, SampleEnd: sm1,
 		IOReadCalls: ioStats.readCalls, IOCoalescedBlocks: ioStats.readCalls, IOReadBytes: ioStats.readBytes, CoalescedIO: o.ReadStrategy == ReadStrategyCoalesced}
@@ -171,6 +177,10 @@ func (s *File) renderInterpolatedPositions(traceIndices []int64, positions []flo
 			rightValue := traces[right][y0]*(1-fractionY) + traces[right][y1]*fractionY
 			value := leftValue*(1-fractionX) + rightValue*fractionX
 			if math.IsNaN(value) || math.IsInf(value, 0) {
+				if o.KeepInvalid {
+					values[y*o.Width+x] = math.NaN()
+					continue
+				}
 				value = 0
 			}
 			values[y*o.Width+x] = value

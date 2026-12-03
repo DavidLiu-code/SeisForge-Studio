@@ -2,12 +2,9 @@
 
 package segy
 
-import (
-	"os"
-	"path/filepath"
-)
+import "path/filepath"
 
-func metadataCanonicalPath(_ *os.File, path string) (string, error) {
+func metadataCanonicalPath(_ fileReader, path string) (string, error) {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
 		return "", err

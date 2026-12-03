@@ -56,3 +56,25 @@ func TestFinitePercentileInterpolatesAndRetainsFiniteExtreme(t *testing.T) {
 		t.Fatal("non-finite-only percentile was accepted")
 	}
 }
+
+func TestFiniteExtremeTraceStatisticsStayRepresentable(t *testing.T) {
+	max := math.MaxFloat64
+	stats := ComputeTraceStats([]float64{-max, math.NaN(), max})
+	if stats.FiniteCount != 2 || stats.NonFiniteCount != 1 {
+		t.Fatalf("unexpected counts: %+v", stats)
+	}
+	if stats.Min != -max || stats.Max != max || !(math.Abs(stats.Mean) <= max*1e-15) || !(math.Abs(stats.StdDev/max-1) <= 1e-15) || !(math.Abs(stats.RMS/max-1) <= 1e-15) {
+		t.Errorf("extreme finite statistics: mean=%g rms=%g stddev=%g, want 0 / %g / %g", stats.Mean, stats.RMS, stats.StdDev, max, max)
+	}
+	if !(math.Abs(stats.P01/max+.98) <= 1e-15) || stats.P50 != 0 || !(math.Abs(stats.P99/max-.98) <= 1e-15) {
+		t.Errorf("extreme finite percentiles: %g %g %g, want [-0.98 0 0.98]*MaxFloat64", stats.P01, stats.P50, stats.P99)
+	}
+	median, err := FinitePercentile([]float64{-max, max}, 50)
+	if err != nil || median != 0 {
+		t.Errorf("pooled median %g, %v; want finite zero", median, err)
+	}
+	if got := ComputeTraceStats([]float64{-max, 1, max}).Mean; !(math.Abs(got-1.0/3) <= 1e-15) {
+		t.Errorf("mean with finite cancellation = %g, want 1/3", got)
+	}
+	t.Logf("±MaxFloat64: mean=%g stddev=%g RMS=%g P01/P50/P99=%g/%g/%g", stats.Mean, stats.StdDev, stats.RMS, stats.P01, stats.P50, stats.P99)
+}

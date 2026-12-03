@@ -88,8 +88,7 @@ not to the new filterfix executable:
 - PASS: the earlier acceptance window closed normally. This alone does not
   establish resource convergence or Reader/GDI leak freedom.
 
-The fixture directory is
-`C:\Users\Administrator\AppData\Local\Temp\seisforge-compare-4068441488`.
+The acceptance used a temporary directory containing synthetic fixtures; it is not included in the repository.
 Detailed observations, build provenance, pending checks and process resource
 snapshots are recorded in ignored
 `artifacts/prestack_release_candidate/compare-gate-2026-10-26.md`.

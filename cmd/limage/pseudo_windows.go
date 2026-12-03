@@ -153,6 +153,7 @@ type pseudoCurtainSegment struct {
 	positions                          []float64
 	sampleStart, sampleEnd             int
 	timeStartMS, timeEndMS             float64
+	displayMin, displayMax             float64
 	preview                            bool
 }
 
@@ -297,34 +298,36 @@ type pseudoSession struct {
 }
 
 type pseudoLoadJob struct {
-	windowGen            int64
-	lineIndex            int
-	token                int64
-	line                 *projectcore.CrookedProjectLine
-	geometry             *geometrycore.CrookedLineGeometry
-	geometryCalibrated   bool
-	geometryFingerprint  string
-	canonicalUnavailable bool
-	existingMultiplier   float64
-	projectMultiplier    float64
-	spec                 segy.TraceCoordinateSpec
-	size                 pseudo3dcore.TextureSize
-	gain                 float64
-	agc                  bool
-	clip                 float64
-	displayMode          segy.DisplayMode
-	readStrategy         segy.RenderReadStrategy
-	spatialRange         pseudo3dcore.XYRange
-	rangeGeneration      int64
-	timeRange            pseudo3dcore.TimeRange
-	timeRangeGeneration  int64
-	sampleStart          int
-	sampleEnd            int
-	timeStartMS          float64
-	timeEndMS            float64
-	reusableSegments     []pseudoCurtainSegment
-	textureCache         *pseudocachecore.Cache
-	skipPersistentCache  bool
+	windowGen              int64
+	lineIndex              int
+	token                  int64
+	line                   *projectcore.CrookedProjectLine
+	geometry               *geometrycore.CrookedLineGeometry
+	geometryCalibrated     bool
+	geometryFingerprint    string
+	canonicalUnavailable   bool
+	existingMultiplier     float64
+	projectMultiplier      float64
+	spec                   segy.TraceCoordinateSpec
+	size                   pseudo3dcore.TextureSize
+	gain                   float64
+	agc                    bool
+	clip                   float64
+	displayMode            segy.DisplayMode
+	readStrategy           segy.RenderReadStrategy
+	spatialRange           pseudo3dcore.XYRange
+	rangeGeneration        int64
+	timeRange              pseudo3dcore.TimeRange
+	timeRangeGeneration    int64
+	sampleStart            int
+	sampleEnd              int
+	timeStartMS            float64
+	timeEndMS              float64
+	reusableSegments       []pseudoCurtainSegment
+	textureCache           *pseudocachecore.Cache
+	skipPersistentCache    bool
+	displayManual          bool
+	displayMin, displayMax float64
 }
 
 type pseudoLoadResult struct {
@@ -627,6 +630,10 @@ func pseudoTextureWindow2D(source *pseudo3dcore.Texture, uStart, uEnd, vStart, v
 	width, height := minInt(maximum.Width, coveredWidth), minInt(maximum.Height, coveredHeight)
 	width, height = maxInt(2, width), maxInt(2, height)
 	pixels := make([]byte, width*height)
+	var invalid []bool
+	if len(source.Invalid) == source.Width*source.Height {
+		invalid = make([]bool, len(pixels))
+	}
 	for y := 0; y < height; y++ {
 		v := vStart + float64(y)/float64(maxInt(1, height-1))*(vEnd-vStart)
 		sourceY := clampInt(int(math.Round(v*float64(source.Height-1))), 0, source.Height-1)
@@ -634,9 +641,12 @@ func pseudoTextureWindow2D(source *pseudo3dcore.Texture, uStart, uEnd, vStart, v
 			u := uStart + float64(x)/float64(maxInt(1, width-1))*(uEnd-uStart)
 			sourceX := clampInt(int(math.Round(u*float64(source.Width-1))), 0, source.Width-1)
 			pixels[y*width+x] = source.Indices[sourceY*source.Width+sourceX]
+			if invalid != nil {
+				invalid[y*width+x] = source.Invalid[sourceY*source.Width+sourceX]
+			}
 		}
 	}
-	return &pseudo3dcore.Texture{Width: width, Height: height, Indices: pixels}
+	return &pseudo3dcore.Texture{Width: width, Height: height, Indices: pixels, Invalid: invalid}
 }
 
 func pseudoSegmentsForRuns(runs []pseudo3dcore.TraceRun, size pseudo3dcore.TextureSize, sources []pseudoCurtainSegment) (segments []pseudoCurtainSegment, fullyCovered bool) {
@@ -1014,7 +1024,11 @@ func insertPseudoColumn(index int, label string, width int) {
 
 func pseudoSceneRect() RECT {
 	cw, ch := clientSize(pseudoHwnd)
-	return RECT{Left: 12, Top: 70, Right: int32(maxInt(150, cw-310)), Bottom: int32(maxInt(170, ch-38))}
+	right := cw - 310
+	if !remainingColorHidden(pseudoHwnd, displayPseudoKey) {
+		right -= 68
+	}
+	return RECT{Left: 12, Top: 70, Right: int32(maxInt(150, right)), Bottom: int32(maxInt(170, ch-38))}
 }
 
 func pseudoListRect() RECT {
@@ -1538,6 +1552,10 @@ func enqueuePseudoLine(index int) {
 		rangeGeneration: pseudoState.rangeGeneration, timeRange: pseudoState.timeRange, timeRangeGeneration: pseudoState.timeRangeGeneration,
 		sampleStart: state.sampleStart, sampleEnd: state.sampleEnd, timeStartMS: state.timeStartMS, timeEndMS: state.timeEndMS,
 		reusableSegments: pseudoExactSegmentSourcesForWindow(state, state.sampleStart, state.sampleEnd), textureCache: pseudoState.textureCache}
+	if mapping, ok := displayCommitted(pseudoHwnd, displayPseudoKey); ok && mapping.Color != nil {
+		job.displayManual, job.displayMin, job.displayMax = true, mapping.Color.Range.Min, mapping.Color.Range.Max
+		job.reusableSegments, job.textureCache, job.skipPersistentCache = nil, nil, true
+	}
 	refreshPseudoLineRow(index)
 	select {
 	case pseudoState.loadQueue <- job:
@@ -1681,12 +1699,24 @@ func performPseudoLoad(job pseudoLoadJob) *pseudoLoadResult {
 		if readStrategy == segy.ReadStrategyDefault {
 			readStrategy = segy.ReadStrategySparseMapped
 		}
-		pixels, renderStats, renderErr := reader.RenderTracePositions(run.TraceIndices, run.Positions, run.PositionStart, run.PositionEnd, segy.RenderOptions{
+		var invalid []bool
+		opts := segy.RenderOptions{
 			Width: sizes[i].Width, Height: sizes[i].Height, AGC: job.agc, ClipPercent: job.clip, GainPercent: job.gain,
+			UseValueLimits: job.displayManual, MinValue: job.displayMin, MaxValue: job.displayMax,
 			SampleStart: job.sampleStart, SampleEnd: job.sampleEnd, DisplayMode: job.displayMode,
 			ReadStrategy: readStrategy, Workers: pseudoBlockWorkerCount(),
 			Stage: func(stage segy.RenderStage) { postPseudoLoadStage(job.windowGen, stage) },
-		})
+		}
+		if job.displayManual {
+			opts.KeepInvalid = true
+			opts.CaptureDisplayValues = func(v []float64) {
+				invalid = make([]bool, len(v))
+				for i, sample := range v {
+					invalid[i] = !finiteFloat(sample)
+				}
+			}
+		}
+		pixels, renderStats, renderErr := reader.RenderTracePositions(run.TraceIndices, run.Positions, run.PositionStart, run.PositionEnd, opts)
 		if renderErr != nil {
 			result.err = renderErr
 			return result
@@ -1694,7 +1724,8 @@ func performPseudoLoad(job pseudoLoadJob) *pseudoLoadResult {
 		result.segments = append(result.segments, pseudoCurtainSegment{points: run.Points, u: run.U, length: run.Length,
 			positionStart: run.PositionStart, positionEnd: run.PositionEnd, traceIndices: append([]int64(nil), run.TraceIndices...), positions: append([]float64(nil), run.Positions...),
 			sampleStart: job.sampleStart, sampleEnd: job.sampleEnd, timeStartMS: job.timeStartMS, timeEndMS: job.timeEndMS,
-			texture: &pseudo3dcore.Texture{Width: sizes[i].Width, Height: sizes[i].Height, Indices: pixels}})
+			displayMin: renderStats.MapMin, displayMax: renderStats.MapMax,
+			texture: &pseudo3dcore.Texture{Width: sizes[i].Width, Height: sizes[i].Height, Indices: pixels, Invalid: invalid}})
 		result.ioReadCalls += renderStats.IOReadCalls
 		result.ioReadBytes += renderStats.IOReadBytes
 		result.inputTraceCount += renderStats.InputTraceCount
@@ -2004,8 +2035,12 @@ func queuePseudoSceneRenderScale(force bool, scale float64, final, refineAfterPr
 	scale = math.Max(.25, math.Min(1, scale))
 	width, height = maxInt(2, int(math.Round(float64(width)*scale))), maxInt(2, int(math.Round(float64(height)*scale)))
 	scene, refs := currentPseudoScene()
+	palette := pseudoPalette(pseudoState.paletteIndex)
+	if edited, ok := pseudoEditedPalette(); ok {
+		palette = edited
+	}
 	request := pseudoRenderRequest{windowGen: pseudoState.windowGeneration, renderGen: atomic.AddInt64(&pseudoRenderGen, 1),
-		scene: scene, camera: pseudoState.camera, palette: pseudoPalette(pseudoState.paletteIndex), width: width, height: height, refs: refs,
+		scene: scene, camera: pseudoState.camera, palette: palette, width: width, height: height, refs: refs,
 		preview: scale < .999, final: final, refineAfterPreview: refineAfterPreview}
 	pseudoState.lastRenderRequest = time.Now()
 	select {
@@ -2383,6 +2418,7 @@ func changePseudoPalette(index int) {
 	saveCrookedDefaults()
 	if len(crookedState.indices) > 0 {
 		crookedState.bgra = crookedPaletteBGRA(crookedState.indices, index)
+		crookedRecolorDisplay()
 		invalidateCrookedBase()
 	}
 	pseudoApplyPalette(index)
@@ -3137,6 +3173,7 @@ func paintPseudoDynamicOverlays(hdc uintptr, area RECT) {
 }
 
 func paintPseudo() {
+	displayBeginPaint(pseudoHwnd)
 	var paint PAINTSTRUCT
 	hdc, _, _ := pBeginPaint.Call(pseudoHwnd, uintptr(unsafe.Pointer(&paint)))
 	if hdc != 0 {
@@ -3162,6 +3199,7 @@ func paintPseudo() {
 			drawHomeText(hdc, hFont, rgbRef(51, 65, 85), fmt.Sprintf("X %.3f – %.3f    Y %.3f – %.3f    Time %.1f – %.1f ms", bounds.XMin, bounds.XMax, bounds.YMin, bounds.YMax, bounds.TimeMinMS, bounds.TimeMaxMS), labelRect, DT_LEFT|DT_VCENTER|DT_SINGLELINE)
 		}
 		paintPseudoDynamicOverlays(hdc, area)
+		drawPseudoDisplayAxes(hdc, area)
 	}
 	pEndPaint.Call(pseudoHwnd, uintptr(unsafe.Pointer(&paint)))
 }
@@ -3285,6 +3323,10 @@ func pseudoWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case WM_LBUTTONDBLCLK:
 		x, y := mousePoint(lParam)
+		if wParam&pseudoMKControl == 0 && displaySurfaceClick(h, x, y, false) {
+			cancelPseudoLeftDrag()
+			return 0
+		}
 		if wParam&pseudoMKControl == 0 && rectContains(pseudoSceneRect(), x, y) {
 			if pseudoState.timeDragging {
 				cancelPseudoTimeDrag()
@@ -3428,6 +3470,13 @@ func pseudoWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 	case WM_RBUTTONUP:
 		if pseudoState.zooming {
+			x, y := mousePoint(lParam)
+			if absInt(x-pseudoState.dragStartX) < 4 && absInt(y-pseudoState.dragStartY) < 4 && displaySurfaceClick(h, x, y, true) {
+				pseudoState.zooming = false
+				pReleaseCapture.Call()
+				updatePseudoExportButton()
+				return 0
+			}
 			pseudoState.zooming = false
 			pReleaseCapture.Call()
 			queuePseudoSceneRender(true)
@@ -3470,7 +3519,12 @@ func pseudoWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case WM_CLOSE:
 		pDestroyWindow.Call(h)
 		return 0
+	case 0x007B: // WM_CONTEXTMENU
+		if displayContextMenu(h, lParam) {
+			return 0
+		}
 	case WM_DESTROY:
+		displayCloseOwner(h)
 		projectName, generation := pseudoProjectName(), pseudoState.workspaceGeneration
 		cancelPseudoExportForProjectClose()
 		atomic.AddInt64(&pseudoWindowGen, 1)

@@ -75,3 +75,30 @@ cmd/licensegen/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Local external algorithm modules are never part of the public repository.
+# Source must live outside this worktree; these rules only prevent accidents.
+/private_algorithms/
+/algorithms-private/
+/local_algorithms/
+/private_plugins/
+/private_build/
+/dist/private/
+*.sfplugin
+*.sfalgorithm
+*.private.exe
+*.private.zip
+*.sfdata
+go.work
+go.work.sum
+
+# Private model weights and training outputs
+*.pth
+*.pt
+*.onnx
+*.safetensors
+*.ckpt
+*.h5
+*.hdf5
+/training_data/
+/model_weights/

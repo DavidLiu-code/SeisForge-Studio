@@ -10,7 +10,7 @@ Limage v1.8.7 validation
    result: PASS
 
 3. Binary identification
-   /mnt/data/Limage_v1.8.7_x64.exe: PE32+ executable for MS Windows 6.01 (GUI), x86-64, 15 sections
+   Limage_v1.8.7_x64.exe: PE32+ executable for MS Windows 6.01 (GUI), x86-64, 15 sections
 
 4. SHA-256
    b214909fe52f5a68f5eadf66393218b090face1c3a3a3eaac4aaeb786ad91a9d  Limage_v1.8.7_x64.exe

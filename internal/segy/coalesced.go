@@ -369,6 +369,10 @@ func (s *File) renderColumnsCoalesced(o RenderOptions, traceForX func(x int) int
 						value /= scale
 					}
 					if math.IsNaN(value) || math.IsInf(value, 0) {
+						if o.KeepInvalid {
+							vals[y*o.Width+x] = math.NaN()
+							continue
+						}
 						value = 0
 					}
 					vals[y*o.Width+x] = value
@@ -444,6 +448,10 @@ func (s *File) renderInterpolatedPositionsCoalesced(traceIndices []int64, positi
 			rightValue := traces[right][y0]*(1-fractionY) + traces[right][y1]*fractionY
 			value := leftValue*(1-fractionX) + rightValue*fractionX
 			if math.IsNaN(value) || math.IsInf(value, 0) {
+				if o.KeepInvalid {
+					values[y*o.Width+x] = math.NaN()
+					continue
+				}
 				value = 0
 			}
 			values[y*o.Width+x] = value

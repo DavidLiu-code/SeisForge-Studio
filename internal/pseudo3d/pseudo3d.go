@@ -302,6 +302,9 @@ type Bounds struct {
 type Texture struct {
 	Width, Height int
 	Indices       []byte
+	// Invalid is an optional in-memory mask for opt-in display remapping.
+	// It is not part of the on-disk legacy texture cache.
+	Invalid []bool
 }
 
 func (t *Texture) Valid() bool {
@@ -1269,7 +1272,11 @@ func rasterTriangleBand(image []byte, zbuf []float32, width, height, bandMinY, b
 			zbuf[zi] = float32(depth)
 			tx := clampInt(int(math.Round(clamp(u, 0, 1)*float64(texture.Width-1))), 0, texture.Width-1)
 			ty := clampInt(int(math.Round(clamp(v, 0, 1)*float64(texture.Height-1))), 0, texture.Height-1)
-			color := palette[texture.Indices[ty*texture.Width+tx]]
+			texel := ty*texture.Width + tx
+			color := palette[texture.Indices[texel]]
+			if texel < len(texture.Invalid) && texture.Invalid[texel] {
+				color = Color{R: 225, G: 225, B: 225}
+			}
 			di := zi * 4
 			image[di], image[di+1], image[di+2], image[di+3] = color.B, color.G, color.R, 0
 			written++

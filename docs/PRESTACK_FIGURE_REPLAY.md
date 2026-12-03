@@ -37,9 +37,9 @@ SeisForge Studio 的命令行入口重新读取 SEG-Y 并绘制 PNG，不需要�
 文件移到其他电脑时，用参数指定**同一构建的 EXE**及内容相同的源数据：
 
 ```powershell
-.\render.ps1 -Tool 'D:\Tools\SeisForgeStudio.exe' `
-  -SourceA 'D:\Data\A.sgy' -SourceB 'D:\Data\B.sgy' `
-  -Output 'D:\Results\comparison.png'
+.\render.ps1 -Tool '.\SeisForgeStudio.exe' `
+  -SourceA '.\fixtures\A.sgy' `
+  -Output '.\output.png'
 ```
 
 Gather 或未加载 B 的 Compare 不需要 `-SourceB`。执行电脑仍需要有效的

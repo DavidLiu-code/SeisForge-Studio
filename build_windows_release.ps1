@@ -1,15 +1,12 @@
 param(
-    [string]$Output = "SeisForgeStudio_v1.10.4_compare_x64.exe"
+    [string]$Output = "SeisForgeStudio_v1.10.5_x64.exe"
 )
 
 $ErrorActionPreference = "Stop"
 $repoPath = (Resolve-Path -LiteralPath $PSScriptRoot).Path
 $outputPath = if ([System.IO.Path]::IsPathRooted($Output)) { $Output } else { Join-Path $repoPath $Output }
 
-$goCandidates = @(
-    (Join-Path $env:ProgramFiles "Go\bin\go.exe"),
-    "C:\Go\bin\go.exe"
-)
+$goCandidates = @((Join-Path $env:ProgramFiles "Go\bin\go.exe"))
 $goExe = $null
 foreach ($candidate in $goCandidates) {
     if ($candidate -and (Test-Path -LiteralPath $candidate)) {
@@ -32,7 +29,7 @@ try {
     & $goExe test ./... -count=1
     if ($LASTEXITCODE -ne 0) { throw "go test failed with exit code $LASTEXITCODE" }
 
-    & $goExe build -trimpath '-ldflags=-s -w -H=windowsgui' -o $outputPath ./cmd/limage
+    & $goExe build -buildvcs=false -trimpath '-ldflags=-s -w -H=windowsgui' -o $outputPath ./cmd/limage
     if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
 } finally {
     Pop-Location

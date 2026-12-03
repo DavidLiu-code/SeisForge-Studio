@@ -75,6 +75,43 @@ func TestNearestCompareLineTraceUsesNearestGeometryCoordinate(t *testing.T) {
 	}
 }
 
+func TestCompareTraceSelectionCannotPickSkippedPhysicalTrace(t *testing.T) {
+	restore := installCompareTraceSelectionFixture(t)
+	defer restore()
+	oldActive := compareWorkspaceActive
+	oldStart, oldEnd, oldStep := compareTraceStart, compareTraceEnd, compareTraceStep
+	defer func() {
+		compareWorkspaceActive = oldActive
+		compareTraceStart, compareTraceEnd, compareTraceStep = oldStart, oldEnd, oldStep
+	}()
+	compareWorkspaceActive = true
+	compareTraceStart, compareTraceEnd, compareTraceStep = 3, 5, 2
+	// Physical trace 4 at coordinate 110 is excluded from this display.
+	selection, err := compareTraceSelectionForWorld(0, 110, 17)
+	if err != nil || len(selection.Targets) != 1 || selection.Targets[0].Trace != 3 || selection.Targets[0].Crossline != 100 {
+		t.Fatalf("picked a hidden physical trace: %+v / %v", selection, err)
+	}
+	compareTraceStart, compareTraceEnd = 1000, 1001
+	if _, err := compareTraceSelectionForWorld(0, 110, 17); err == nil {
+		t.Fatal("empty visible physical range must not select a hidden trace")
+	}
+}
+
+func TestFilterLineRangeHonorsNarrowAndSingleTraceRanges(t *testing.T) {
+	traces, coords := filterLineRange([]int64{10, 11, 12, 13}, []int32{100, 110, 120, 130}, 110, 110)
+	if len(traces) != 1 || traces[0] != 11 || len(coords) != 1 || coords[0] != 110 {
+		t.Fatalf("single selected trace expanded or lost: %v / %v", traces, coords)
+	}
+	traces, coords = filterLineRange([]int64{10, 11, 12, 13}, []int32{100, 110, 120, 130}, 115, 125)
+	if len(traces) != 1 || traces[0] != 12 || len(coords) != 1 || coords[0] != 120 {
+		t.Fatalf("narrow selected range expanded: %v / %v", traces, coords)
+	}
+	traces, coords = filterLineRange([]int64{10, 11}, []int32{100, 110}, 500, 600)
+	if len(traces) != 0 || len(coords) != 0 {
+		t.Fatalf("empty selected range unexpectedly restored all traces: %v / %v", traces, coords)
+	}
+}
+
 func TestCompareTraceSelectionMapsInlinePanelsAndDifferencePair(t *testing.T) {
 	restore := installCompareTraceSelectionFixture(t)
 	defer restore()

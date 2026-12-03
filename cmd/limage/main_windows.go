@@ -49,6 +49,7 @@ var (
 	pSendMessageW             = user32.NewProc("SendMessageW")
 	pMoveWindow               = user32.NewProc("MoveWindow")
 	pIsWindowVisible          = user32.NewProc("IsWindowVisible")
+	pSetWindowPos             = user32.NewProc("SetWindowPos")
 	pEnableWindow             = user32.NewProc("EnableWindow")
 	pDestroyWindow            = user32.NewProc("DestroyWindow")
 	pSetForeground            = user32.NewProc("SetForegroundWindow")
@@ -142,6 +143,10 @@ const (
 	SW_HIDE             = 0
 	SW_SHOW             = 5
 	SW_SHOWNA           = 8
+	SWP_NOSIZE          = 0x0001
+	SWP_NOMOVE          = 0x0002
+	SWP_NOZORDER        = 0x0004
+	SWP_NOACTIVATE      = 0x0010
 	SW_RESTORE          = 9
 	COLOR_WINDOW        = 5
 	COLOR_BTNFACE       = 15
@@ -271,24 +276,25 @@ const (
 	ID_VOLUME  = 1014
 
 	APP_NAME        = "SeisForge Studio"
-	APP_VERSION     = "1.10.4"
+	APP_VERSION     = "1.10.5"
 	APP_PROJECT_URL = "https://github.com/DavidLiu-code/SeisForge-Studio"
 
-	IDP_OK       = 2001
-	IDP_APPLY    = 2002
-	IDP_CANCEL   = 2003
-	IDP_TABS     = 2004
-	IDP_GAIN     = 2005
-	IDP_LIMIT    = 2006
-	IDP_MIN      = 2007
-	IDP_MAX      = 2008
-	IDP_FIX      = 2009
-	IDP_FIXW     = 2010
-	IDP_FIXH     = 2011
-	IDP_WIGGLE   = 2012
-	IDP_DISPMODE = 2013
-
-	IDM_RESETCOL = 3001
+	IDP_OK         = 2001
+	IDP_APPLY      = 2002
+	IDP_CANCEL     = 2003
+	IDP_TABS       = 2004
+	IDP_GAIN       = 2005
+	IDP_LIMIT      = 2006
+	IDP_MIN        = 2007
+	IDP_MAX        = 2008
+	IDP_FIX        = 2009
+	IDP_FIXW       = 2010
+	IDP_FIXH       = 2011
+	IDP_WIGGLE     = 2012
+	IDP_DISPMODE   = 2013
+	IDP_PLOT_TYPE  = 2014
+	IDP_GAIN_RANGE = 2015
+	IDP_SIZE       = 2016
 )
 
 type POINT struct{ X, Y int32 }
@@ -369,12 +375,21 @@ type MINMAXINFO struct {
 }
 
 type paramControls struct {
-	tabs                          uintptr
-	gain, limit, minEdit, maxEdit uintptr
-	minOriginal, maxOriginal      uintptr
-	fix, fixW, fixH               uintptr
-	wiggle, displayMode           uintptr
-	pages                         [3][]uintptr
+	tabs                                          uintptr
+	gain, limit, minEdit, maxEdit                 uintptr
+	minOriginal, maxOriginal                      uintptr
+	fix, fixW, fixH                               uintptr
+	wiggle, displayMode                           uintptr
+	plotType, waveColors, waveReverse, rasterHint uintptr
+	waveFields                                    [3]uintptr
+	waveUI                                        poststackWaveParamControls
+	axes                                          [6]uintptr
+	axisInitial                                   [6]string
+	surfaceIdentity, surfaceKey                   string
+	limitInitialOn                                bool
+	limitInitial                                  [2]string
+	preferGainRange                               bool
+	pages                                         [3][]uintptr
 }
 
 var (
@@ -426,8 +441,9 @@ var (
 
 	paramHwnd     uintptr
 	paramOwner    uintptr
+	paramCompareA string
+	paramLegacyA  *segy.File
 	pc            paramControls
-	markHwnd      uintptr
 	legacyBitmaps []uintptr
 )
 
@@ -508,7 +524,7 @@ func createCtrl(parent uintptr, class, text string, style uint32, x, y, w, heigh
 	return hwndCtrl
 }
 
-func makeLegacyBitmap(index int) uintptr {
+func newLegacyBitmap(index int) uintptr {
 	if index < 0 || index >= len(legacyIconPixels) {
 		return 0
 	}
@@ -516,6 +532,9 @@ func makeLegacyBitmap(index int) uintptr {
 	var bits uintptr
 	hbm, _, _ := pCreateDIBSection.Call(0, uintptr(unsafe.Pointer(&bmi)), DIB_RGB_COLORS, uintptr(unsafe.Pointer(&bits)), 0, 0)
 	if hbm == 0 || bits == 0 {
+		if hbm != 0 {
+			pDeleteObject.Call(hbm)
+		}
 		return 0
 	}
 	sys, _, _ := pGetSysColor.Call(COLOR_BTNFACE)
@@ -529,7 +548,14 @@ func makeLegacyBitmap(index int) uintptr {
 		j := i * 4
 		dst[j], dst[j+1], dst[j+2], dst[j+3] = b, g, r, 0
 	}
-	legacyBitmaps = append(legacyBitmaps, hbm)
+	return hbm
+}
+
+func makeLegacyBitmap(index int) uintptr {
+	hbm := newLegacyBitmap(index)
+	if hbm != 0 {
+		legacyBitmaps = append(legacyBitmaps, hbm)
+	}
 	return hbm
 }
 
@@ -581,6 +607,10 @@ func saveDialog(owner uintptr) string {
 }
 
 func saveSegyDialog(owner uintptr, defaultName string) string {
+	return saveSegyDialogWithOverwrite(owner, defaultName, true)
+}
+
+func saveSegyDialogWithOverwrite(owner uintptr, defaultName string, allowOverwrite bool) string {
 	buf := make([]uint16, 32768)
 	if defaultName != "" {
 		u := syscall.StringToUTF16(defaultName)
@@ -590,9 +620,13 @@ func saveSegyDialog(owner uintptr, defaultName string) string {
 		copy(buf, u)
 	}
 	fil := []uint16{'S', 'E', 'G', '-', 'Y', ' ', 's', 'e', 'c', 't', 'i', 'o', 'n', ' ', '(', '*', '.', 's', 'g', 'y', ';', '*', '.', 's', 'e', 'g', 'y', ')', 0, '*', '.', 's', 'g', 'y', ';', '*', '.', 's', 'e', 'g', 'y', 0, 0}
+	flags := uint32(OFN_EXPLORER)
+	if allowOverwrite {
+		flags |= OFN_OVERWRITEPROMPT
+	}
 	of := OPENFILENAME{LStructSize: uint32(unsafe.Sizeof(OPENFILENAME{})), HwndOwner: owner,
 		LpstrFilter: uintptr(unsafe.Pointer(&fil[0])), NFilterIndex: 1, LpstrFile: uintptr(unsafe.Pointer(&buf[0])),
-		NMaxFile: uint32(len(buf)), Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT, LpstrDefExt: uintptr(unsafe.Pointer(u16("sgy")))}
+		NMaxFile: uint32(len(buf)), Flags: flags, LpstrDefExt: uintptr(unsafe.Pointer(u16("sgy")))}
 	r, _, _ := pGetSaveFileNameW.Call(uintptr(unsafe.Pointer(&of)))
 	if r == 0 {
 		return ""
@@ -627,18 +661,8 @@ func viewArea() (x, y, w, h int) {
 // imageArea returns the actual seismic plotting rectangle.  The original
 // Fimage reserved space on all four sides of the data for trace/time axes.
 func imageArea() (x, y, w, h int) {
-	cw, ch := clientSize(hwnd)
-	x = legacyAxisLeft
-	y = legacyToolbarHeight + legacyAxisTop
-	w = cw - legacyAxisLeft - legacyAxisRight
-	h = ch - legacyToolbarHeight - legacyStatusHeight - legacyAxisTop - legacyAxisBottom
-	if w < 2 {
-		w = 2
-	}
-	if h < 2 {
-		h = 2
-	}
-	return
+	r := seismicMainLayout().Plot
+	return int(r.Left), int(r.Top), max(2, int(r.Right-r.Left)), max(2, int(r.Bottom-r.Top))
 }
 
 func setStatusBase(s string) {
@@ -693,6 +717,13 @@ func coordinateAtPixel(px, py int) (traceNo int64, sample int, timeMS float64, o
 		return 0, 0, 0, false
 	}
 	x, y, w, h := imageArea()
+	rx, ry := seismicMainReverse()
+	if rx {
+		px = x + w - 1 - (px - x)
+	}
+	if ry {
+		py = y + h - 1 - (py - y)
+	}
 	step := lastStats.TraceStep
 	if step < 1 {
 		step = 1
@@ -703,7 +734,12 @@ func coordinateAtPixel(px, py int) (traceNo int64, sample int, timeMS float64, o
 	}
 	idx := int64(0)
 	if w > 1 && count > 1 {
-		idx = int64(math.Round(float64(px-x) * float64(count-1) / float64(w-1)))
+		f := float64(px-x) / float64(w-1)
+		at := f * float64(count-1)
+		if native, measured := displayMainNativeAtFraction(f); measured {
+			at = (native - float64(lastStats.TraceStart+1)) / float64(step)
+		}
+		idx = int64(math.Round(at))
 	}
 	if idx < 0 {
 		idx = 0
@@ -727,7 +763,7 @@ func coordinateAtPixel(px, py int) (traceNo int64, sample int, timeMS float64, o
 		si = ns - 1
 	}
 	sample = lastStats.SampleStart + si
-	timeMS = float64(sample) * float64(sf.Info.SampleIntervalUS) / 1000.0
+	timeMS = mainDisplayOriginMS + float64(sample)*float64(sf.Info.SampleIntervalUS)/1000.0
 	return traceNo, sample, timeMS, true
 }
 
@@ -737,7 +773,13 @@ func updateMouseStatus(px, py int) {
 		if zoomMode {
 			mode = "   [Zoom: drag to select]"
 		}
-		setText(statusLabel, fmt.Sprintf(" Trace %d   Sample %d   Time %s%s", tr, sm, formatAdaptiveTimeMS(tm), mode))
+		timeLabel := seismicDefaultTimeText(tm)
+		if _, ok := displayCommitted(hwnd, mainDisplayKey); ok {
+			_, y := seismicMainAxes()
+			timeLabel = seismicAxisTimeText(tm, displayAxisFor(hwnd, mainDisplayKey, y))
+		}
+		amplitude := profileRawSampleStatus(sf, tr-1, sm, "原样值")
+		setText(statusLabel, fmt.Sprintf(" Trace %d   Sample %d   Time %s%s%s%s", tr, sm, timeLabel, displayDistanceStatus(hwnd, float64(tr)), amplitude, mode))
 	} else if statusBase != "" {
 		setText(statusLabel, statusBase)
 	}
@@ -796,6 +838,13 @@ func applyZoomRect(x0, y0, x1, y1 int) {
 	x1 = clampInt(x1, x, x+w-1)
 	y0 = clampInt(y0, y, y+h-1)
 	y1 = clampInt(y1, y, y+h-1)
+	rx, ry := seismicMainReverse()
+	if rx {
+		x0, x1 = x+w-1-(x0-x), x+w-1-(x1-x)
+	}
+	if ry {
+		y0, y1 = y+h-1-(y0-y), y+h-1-(y1-y)
+	}
 	if x1 < x0 {
 		x0, x1 = x1, x0
 	}
@@ -817,8 +866,16 @@ func applyZoomRect(x0, y0, x1, y1 int) {
 	}
 	leftF := float64(x0-x) / float64(w-1)
 	rightF := float64(x1-x) / float64(w-1)
-	i0 := int64(math.Floor(leftF * float64(maxInt64(count-1, 0))))
-	i1 := int64(math.Ceil(rightF * float64(maxInt64(count-1, 0))))
+	leftRank := leftF * float64(maxInt64(count-1, 0))
+	rightRank := rightF * float64(maxInt64(count-1, 0))
+	if n0, ok := displayMainNativeAtFraction(leftF); ok {
+		if n1, ok := displayMainNativeAtFraction(rightF); ok {
+			first := float64(lastStats.TraceStart + 1)
+			leftRank, rightRank = (n0-first)/float64(step), (n1-first)/float64(step)
+		}
+	}
+	i0 := int64(math.Floor(leftRank + 1e-9))
+	i1 := int64(math.Ceil(rightRank - 1e-9))
 	if i0 < 0 {
 		i0 = 0
 	}
@@ -887,20 +944,9 @@ func applyPalette() {
 	if len(indices) == 0 {
 		return
 	}
-	pal := currentPalette()
-	bgra = make([]byte, len(indices)*4)
-	for i, v := range indices {
-		c := pal[int(v)]
-		j := i * 4
-		bgra[j] = c.b
-		bgra[j+1] = c.g
-		bgra[j+2] = c.r
-		bgra[j+3] = 0
-	}
+	owner := seismicCurrentMappingOwner(hwnd, mainDisplayKey, mainDisplayIdentity, seismicMappingDomain(agc))
+	bgra = seismicColors(owner, mainDisplayKey, mainDisplayValues, indices, currentPalette())
 	invalidateMainImage(false)
-	if markHwnd != 0 {
-		pInvalidateRect.Call(markHwnd, 0, 1)
-	}
 	if compareHwnd != 0 {
 		refreshComparePaletteOnly()
 	}
@@ -949,16 +995,24 @@ func rerender() bool {
 	if h > 1800 {
 		h = 1800
 	}
+	var values []float64
 	p, st, err := sf.RenderWithOptions(segy.RenderOptions{Width: w, Height: h, AGC: agc, ClipPercent: clipPercent, GainPercent: gainPercent,
-		UseValueLimits: useLimits, MinValue: limitMin, MaxValue: limitMax, TraceStart: traceStart, TraceEnd: traceEnd, TraceStep: traceStep, SampleStart: sampleStart, SampleEnd: sampleEnd, DisplayMode: renderDisplayMode})
+		UseValueLimits: useLimits, MinValue: limitMin, MaxValue: limitMax, TraceStart: traceStart, TraceEnd: traceEnd, TraceStep: traceStep, SampleStart: sampleStart, SampleEnd: sampleEnd, DisplayMode: renderDisplayMode, KeepInvalid: true, CaptureDisplayValues: func(v []float64) { values = v }})
 	if err != nil {
 		message(hwnd, APP_NAME+" - Render error", err.Error(), MB_OK|MB_ICONERROR)
 		return false
 	}
 	indices = p
+	mainDisplayValues = values
+	mainDisplayIdentity = fmt.Sprintf("%p:%s", sf, sf.Info.Path)
 	imageW = w
 	imageH = h
 	lastStats = st
+	if us, e := sf.TraceTimeOriginUS(st.TraceStart); e == nil {
+		mainDisplayOriginMS = float64(us) / 1000
+	} else {
+		mainDisplayOriginMS = 0
+	}
 	if !useLimits {
 		limitMin = st.MapMin
 		limitMax = st.MapMax
@@ -1158,12 +1212,16 @@ func paintMain() {
 	}
 	pSetBkMode.Call(hdc, TRANSPARENT)
 	pSetTextColor.Call(hdc, rgbRef(0, 0, 0))
+	displayBeginPaint(hwnd)
 	if len(bgra) > 0 && imageW > 0 && imageH > 0 {
 		x, y, w, h := imageArea()
-		bmi := BITMAPINFO{Header: BITMAPINFOHEADER{Size: uint32(unsafe.Sizeof(BITMAPINFOHEADER{})), Width: int32(imageW), Height: -int32(imageH), Planes: 1, BitCount: 32, Compression: BI_RGB, SizeImage: uint32(len(bgra))}}
-		pSetStretchBltMode.Call(hdc, HALFTONE)
-		pStretchDIBits.Call(hdc, uintptr(x), uintptr(y), uintptr(w), uintptr(h), 0, 0, uintptr(imageW), uintptr(imageH), uintptr(unsafe.Pointer(&bgra[0])), uintptr(unsafe.Pointer(&bmi)), DIB_RGB_COLORS, SRCCOPY)
-		drawAxes(hdc)
+		r := RECT{Left: int32(x), Top: int32(y), Right: int32(x + w), Bottom: int32(y + h)}
+		seismicRegisterMain(r)
+		rx, ry := seismicMainReverse()
+		if !displayPaintMainDistance(hdc, r, bgra, imageW, imageH, rx, ry) {
+			seismicPlot(hdc, r, bgra, imageW, imageH, rx, ry)
+		}
+		seismicMainDecorate(hdc, r)
 		if zoomDragging {
 			x0, x1 := zoomStartX, zoomCurrentX
 			y0, y1 := zoomStartY, zoomCurrentY
@@ -1185,6 +1243,7 @@ func paintMain() {
 			}
 		}
 	}
+	displayPaintAxisNavigation(hdc, hwnd)
 	pEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 }
 
@@ -1192,33 +1251,17 @@ func saveBMP(path string) error {
 	if imageW == 0 || imageH == 0 || len(bgra) == 0 {
 		return fmt.Errorf("no image loaded")
 	}
-	row := imageW * 3
-	stride := (row + 3) &^ 3
-	dataSize := stride * imageH
-	off := 54
-	total := off + dataSize
-	b := make([]byte, total)
-	b[0] = 'B'
-	b[1] = 'M'
-	binary.LittleEndian.PutUint32(b[2:6], uint32(total))
-	binary.LittleEndian.PutUint32(b[10:14], uint32(off))
-	binary.LittleEndian.PutUint32(b[14:18], 40)
-	binary.LittleEndian.PutUint32(b[18:22], uint32(imageW))
-	binary.LittleEndian.PutUint32(b[22:26], uint32(imageH))
-	binary.LittleEndian.PutUint16(b[26:28], 1)
-	binary.LittleEndian.PutUint16(b[28:30], 24)
-	binary.LittleEndian.PutUint32(b[34:38], uint32(dataSize))
-	for y := 0; y < imageH; y++ {
-		srcY := imageH - 1 - y
-		dst := off + y*stride
-		for x := 0; x < imageW; x++ {
-			j := (srcY*imageW + x) * 4
-			b[dst+x*3] = bgra[j]
-			b[dst+x*3+1] = bgra[j+1]
-			b[dst+x*3+2] = bgra[j+2]
+	layout := seismicMainLayout()
+	top := layout.Outer.Top
+	r := displayTranslateRect(layout.Plot, 0, -top)
+	w, h := int(layout.Outer.Right), int(layout.Outer.Bottom-top)
+	rx, ry := seismicMainReverse()
+	return saveSeismicDisplayBMP(path, w, h, func(dc uintptr) {
+		if !displayPaintMainDistance(dc, r, bgra, imageW, imageH, rx, ry) {
+			seismicPlot(dc, r, bgra, imageW, imageH, rx, ry)
 		}
-	}
-	return os.WriteFile(path, b, 0644)
+		seismicMainDecorate(dc, r)
+	})
 }
 
 func createMainUI() {
@@ -1258,35 +1301,53 @@ func layoutMain() {
 	}
 }
 
-func showParamDialog() {
-	if sf == nil {
-		message(hwnd, "参数", "请先打开SEG-Y数据。", MB_OK|MB_ICONINFORMATION)
+func showParamDialog(owner uintptr) {
+	if owner == 0 {
+		return
+	}
+	if (owner == compareHwnd && compareAPath == "") || (owner != compareHwnd && sf == nil) {
+		message(owner, "参数", "请先打开SEG-Y数据。", MB_OK|MB_ICONINFORMATION)
 		return
 	}
 	if paramHwnd != 0 {
-		pSetForeground.Call(paramHwnd)
+		if paramOwner == owner {
+			showOwnedSettingsWindow(paramHwnd)
+		} else {
+			message(owner, "参数", "另一剖面正在编辑参数，请先关闭对应的参数窗口。", MB_OK|MB_ICONINFORMATION)
+		}
 		return
 	}
-	paramOwner = hwnd
-	if compareHwnd != 0 {
-		paramOwner = compareHwnd
-	}
-	pEnableWindow.Call(paramOwner, 0)
-	h, _, _ := pCreateWindowExW.Call(1, uintptr(unsafe.Pointer(u16("Limage64Param"))), uintptr(unsafe.Pointer(u16("参数"))), WS_POPUP|WS_CAPTION|WS_SYSMENU,
-		uintptr(CW_USEDEFAULT), uintptr(CW_USEDEFAULT), 390, 390, paramOwner, 0, 0, 0)
+	h, _, _ := pCreateWindowExW.Call(1|settingsToolWindowStyle, uintptr(unsafe.Pointer(u16("Limage64Param"))), uintptr(unsafe.Pointer(u16("参数"))), WS_POPUP|WS_CAPTION|WS_SYSMENU,
+		0, 0, 390, 390, owner, 0, 0, 0)
 	if h == 0 {
-		pEnableWindow.Call(paramOwner, 1)
 		return
 	}
-	paramHwnd = h
+	paramHwnd, paramOwner = h, owner
+	if owner == compareHwnd {
+		paramCompareA = compareAPath
+	} else {
+		paramLegacyA = sf
+	}
 	createParamUI()
-	pShowWindow.Call(h, SW_SHOW)
+	// CW_USEDEFAULT is only meaningful for overlapped windows. Centre our
+	// owned popup explicitly; otherwise its origin can fall off-screen.
+	var dialogRect, ownerRect RECT
+	if ok, _, _ := algorithmGetWindowRect.Call(h, uintptr(unsafe.Pointer(&dialogRect))); ok != 0 {
+		if ok, _, _ := algorithmGetWindowRect.Call(owner, uintptr(unsafe.Pointer(&ownerRect))); ok != 0 {
+			w, height := rectWH(dialogRect)
+			x := ownerRect.Left + (ownerRect.Right-ownerRect.Left-int32(w))/2
+			y := ownerRect.Top + (ownerRect.Bottom-ownerRect.Top-int32(height))/2
+			r := displayEditorFitWorkArea(RECT{Left: x, Top: y, Right: x + int32(w), Bottom: y + int32(height)}, displayEditorWorkArea(owner, nil))
+			pMoveWindow.Call(h, uintptr(r.Left), uintptr(r.Top), uintptr(w), uintptr(height), 0)
+		}
+	}
+	showOwnedSettingsWindow(h)
 	pUpdateWindow.Call(h)
 }
 func addPageCtrl(page int, h uintptr) { pc.pages[page] = append(pc.pages[page], h) }
 func createParamUI() {
 	pc = paramControls{}
-	pc.tabs = createCtrl(paramHwnd, "SysTabControl32", "", WS_CHILD|WS_VISIBLE|WS_TABSTOP, 5, 9, 361, 280, IDP_TABS)
+	pc.tabs = createCtrl(paramHwnd, "SysTabControl32", "", WS_CHILD|WS_VISIBLE|WS_TABSTOP|poststackToolbarClipSiblings, 5, 9, 361, 280, IDP_TABS)
 	for i, n := range []string{"坐标设置", "其它设置", "波形显示"} {
 		ti := TCITEM{Mask: TCIF_TEXT, PszText: u16(n)}
 		pSendMessageW.Call(pc.tabs, TCM_INSERTITEMW, uintptr(i), uintptr(unsafe.Pointer(&ti)))
@@ -1298,31 +1359,38 @@ func createParamUI() {
 	labels := []struct {
 		t    string
 		x, y int
-	}{{"X起始坐标：", 25, 78}, {"X终止坐标：", 25, 104}, {"Y起始坐标：", 191, 78}, {"Y终止坐标：", 191, 104}, {"横坐标间隔：", 25, 130}, {"纵坐标间隔：", 191, 130}}
-	for _, q := range labels {
+	}{{"X 起点：", 25, 78}, {"X 终点：", 25, 104}, {"Y 起点：", 191, 78}, {"Y 终点：", 191, 104}, {"X 目标等分：", 25, 130}, {"Y 目标等分：", 191, 130}}
+	if paramOwner == compareHwnd && compareMode == 2 {
+		labels[4].t, labels[5].t = "X 刻度间隔：", "Y 刻度间隔："
+	}
+	for i, q := range labels {
 		h := createCtrl(paramHwnd, "STATIC", q.t, WS_CHILD|WS_VISIBLE, q.x, q.y, 72, 18, 0)
 		addPageCtrl(0, h)
-		e := createCtrl(paramHwnd, "EDIT", "", WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL, q.x+74, q.y-2, 65, 20, 0)
+		e := createCtrl(paramHwnd, "EDIT", "", WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL, q.x+74, q.y-2, 65, 20, 0)
+		pc.axes[i] = e
 		addPageCtrl(0, e)
+	}
+	if profileEditorSupports(&displayEditor{owner: paramOwner}) {
+		addPageCtrl(0, createPoststackNamedToolButton(paramHwnd, IDP_SIZE, 0, "显示大小…", WS_VISIBLE|BS_PUSHBUTTON, 25, 154, 112, 24))
 	}
 	g2 := createCtrl(paramHwnd, "BUTTON", "", WS_CHILD|WS_VISIBLE|BS_GROUPBOX, 13, 199, 337, 54, 0)
 	addPageCtrl(0, g2)
 	rt := createCtrl(paramHwnd, "BUTTON", "时间域", WS_CHILD|WS_VISIBLE|BS_AUTORADIOBUTTON|WS_GROUP, 29, 211, 80, 18, 0)
 	addPageCtrl(0, rt)
 	pSendMessageW.Call(rt, BM_SETCHECK, BST_CHECKED, 0)
-	rd := createCtrl(paramHwnd, "BUTTON", "深度域", WS_CHILD|WS_VISIBLE|BS_AUTORADIOBUTTON, 29, 232, 80, 18, 0)
+	rd := createCtrl(paramHwnd, "BUTTON", "深度域（不转换）", WS_CHILD|WS_VISIBLE|WS_DISABLED|BS_AUTORADIOBUTTON, 29, 232, 120, 18, 0)
 	addPageCtrl(0, rd)
 	lg := createCtrl(paramHwnd, "STATIC", "数据增益（%）：", WS_CHILD|WS_VISIBLE, 171, 213, 90, 18, 0)
 	addPageCtrl(0, lg)
 	pc.gain = createCtrl(paramHwnd, "EDIT", fmt.Sprintf("%.4g", gainPercent), WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL, 261, 210, 65, 20, IDP_GAIN)
 	addPageCtrl(0, pc.gain)
-	note := createCtrl(paramHwnd, "STATIC", "（增益数值增减对应原版快捷键 Q / W）", WS_CHILD|WS_VISIBLE, 150, 235, 185, 18, 0)
+	note := createCtrl(paramHwnd, "STATIC", "Q +1 / W −1（百分位裁剪）", WS_CHILD|WS_VISIBLE, 150, 235, 185, 18, 0)
 	addPageCtrl(0, note)
 
 	// Tab 2: exact recovered "其它设置" and functional amplitude range limiting.
 	boxFix := createCtrl(paramHwnd, "BUTTON", "", WS_CHILD|BS_GROUPBOX, 13, 49, 337, 59, 0)
 	addPageCtrl(1, boxFix)
-	pc.fix = createCtrl(paramHwnd, "BUTTON", "固定图像尺寸大小", WS_CHILD|BS_AUTOCHECKBOX, 29, 61, 145, 18, IDP_FIX)
+	pc.fix = createCtrl(paramHwnd, "BUTTON", "固定像素尺寸不适用", WS_CHILD|WS_DISABLED|BS_AUTOCHECKBOX, 29, 61, 145, 18, IDP_FIX)
 	addPageCtrl(1, pc.fix)
 	lh := createCtrl(paramHwnd, "STATIC", "图像高度：", WS_CHILD, 188, 61, 72, 18, 0)
 	addPageCtrl(1, lh)
@@ -1336,6 +1404,9 @@ func createParamUI() {
 	addPageCtrl(1, boxRange)
 	pc.limit = createCtrl(paramHwnd, "BUTTON", "限定数据范围", WS_CHILD|BS_AUTOCHECKBOX, 29, 137, 120, 18, IDP_LIMIT)
 	addPageCtrl(1, pc.limit)
+	if paramOwner == compareHwnd && compareMode != 2 {
+		addPageCtrl(1, createPoststackNamedToolButton(paramHwnd, IDP_GAIN_RANGE, 0, "改用 Q/W 增益范围", BS_PUSHBUTTON, 182, 136, 150, 23))
+	}
 	if useLimits {
 		pSendMessageW.Call(pc.limit, BM_SETCHECK, BST_CHECKED, 0)
 	}
@@ -1360,155 +1431,115 @@ func createParamUI() {
 	addPageCtrl(1, pc.maxEdit)
 	updateParamRangeFields()
 
-	// Tab 3: display mode + recovered waveform options. Keep every control
-	// owned by page 2 so inactive tabs never leak text into the coordinate page.
-	dispBox := createCtrl(paramHwnd, "BUTTON", "放大显示方式：", WS_CHILD|BS_GROUPBOX, 13, 47, 337, 78, 0)
-	addPageCtrl(2, dispBox)
-	pc.displayMode = createCtrl(paramHwnd, "COMBOBOX", "", WS_CHILD|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_HASSTRINGS, 28, 68, 120, 180, IDP_DISPMODE)
-	for _, n := range displayModeNames {
-		pSendMessageW.Call(pc.displayMode, CB_ADDSTRING, 0, uintptr(unsafe.Pointer(u16(n))))
-	}
-	pSendMessageW.Call(pc.displayMode, CB_SETCURSEL, uintptr(renderDisplayMode), 0)
-	addPageCtrl(2, pc.displayMode)
-	help := createCtrl(paramHwnd, "STATIC", "自适应：仅在放大时自动平滑（推荐）", WS_CHILD, 164, 70, 170, 35, 0)
-	addPageCtrl(2, help)
+	createPoststackWaveParamPage()
 
-	tbox := createCtrl(paramHwnd, "BUTTON", "类型设定：", WS_CHILD|BS_GROUPBOX, 13, 132, 337, 57, 0)
-	addPageCtrl(2, tbox)
-	for i, q := range []struct {
-		t    string
-		x, y int
-	}{{"波形图", 31, 151}, {"变面积图", 31, 169}, {"波形变面积", 118, 151}, {"彩色图", 118, 169}} {
-		h := createCtrl(paramHwnd, "BUTTON", q.t, WS_CHILD|BS_AUTORADIOBUTTON, q.x, q.y, 90, 18, 0)
-		addPageCtrl(2, h)
-		if i == 3 {
-			pSendMessageW.Call(h, BM_SETCHECK, BST_CHECKED, 0)
-		}
-	}
-
-	vbox := createCtrl(paramHwnd, "BUTTON", "范围设定：", WS_CHILD|BS_GROUPBOX, 13, 195, 337, 82, 0)
-	addPageCtrl(2, vbox)
-	for i, t := range []string{"道距：", "时间：", "振幅："} {
-		y := 213 + i*20
-		l := createCtrl(paramHwnd, "STATIC", t, WS_CHILD, 35, y+2, 48, 18, 0)
-		addPageCtrl(2, l)
-		e := createCtrl(paramHwnd, "EDIT", "0", WS_CHILD|WS_BORDER|ES_AUTOHSCROLL, 230, y, 57, 18, 0)
-		addPageCtrl(2, e)
-	}
-
-	ok := createCtrl(paramHwnd, "BUTTON", "确定", WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_DEFPUSHBUTTON, 48, 304, 65, 25, IDP_OK)
-	apply := createCtrl(paramHwnd, "BUTTON", "应用", WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON, 152, 304, 65, 25, IDP_APPLY)
-	cancel := createCtrl(paramHwnd, "BUTTON", "取消", WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON, 256, 304, 65, 25, IDP_CANCEL)
+	ok := createPoststackNamedToolButton(paramHwnd, IDP_OK, 0, "确定", WS_VISIBLE|BS_DEFPUSHBUTTON, 48, 304, 65, 25)
+	apply := createPoststackNamedToolButton(paramHwnd, IDP_APPLY, 0, "应用", WS_VISIBLE|BS_PUSHBUTTON, 152, 304, 65, 25)
+	cancel := createPoststackNamedToolButton(paramHwnd, IDP_CANCEL, 0, "取消", WS_VISIBLE|BS_PUSHBUTTON, 256, 304, 65, 25)
 	_ = ok
 	_ = apply
 	_ = cancel
+	poststackBindParamSurface()
+	poststackSyncParamModes()
 	setParamPage(0)
 }
 func setParamPage(page int) {
 	for i := 0; i < 3; i++ {
 		showControls(pc.pages[i], i == page)
 	}
+	showPoststackWaveParamSection(page == 2)
 }
 func updateParamRangeFields() {
 	if paramHwnd == 0 {
 		return
 	}
-	if pc.minOriginal != 0 {
-		setText(pc.minOriginal, fmt.Sprintf("%.8g", lastStats.ObservedMin))
-		setText(pc.maxOriginal, fmt.Sprintf("%.8g", lastStats.ObservedMax))
+	stats := lastStats
+	if paramOwner == compareHwnd {
+		stats = compareA.stats
 	}
-	if pc.minEdit != 0 && !useLimits {
-		setText(pc.minEdit, fmt.Sprintf("%.8g", lastStats.MapMin))
-		setText(pc.maxEdit, fmt.Sprintf("%.8g", lastStats.MapMax))
+	if pc.minOriginal != 0 {
+		setText(pc.minOriginal, fmt.Sprintf("%.8g", stats.ObservedMin))
+		setText(pc.maxOriginal, fmt.Sprintf("%.8g", stats.ObservedMax))
+	}
+	if pc.minEdit != 0 && !useLimits && paramOwner != compareHwnd {
+		setText(pc.minEdit, fmt.Sprintf("%.8g", stats.MapMin))
+		setText(pc.maxEdit, fmt.Sprintf("%.8g", stats.MapMax))
 	}
 }
 func applyParamValues() bool {
+	if !parameterDialogSourceCurrent() {
+		message(paramHwnd, "参数", "输入 A 已改变，请重新打开参数窗口。", MB_OK|MB_ICONERROR)
+		return false
+	}
+	nextGain := gainPercent
 	if pc.gain != 0 {
 		if v, err := strconv.ParseFloat(getText(pc.gain), 64); err == nil {
-			if v < 0 || v > 49 {
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 49 {
 				message(paramHwnd, "参数", "数据增益应在 0–49% 之间。原版 Q/W 每次调整 1%。", MB_OK|MB_ICONERROR)
 				return false
 			}
-			gainPercent = v
+			nextGain = v
 		} else {
 			message(paramHwnd, "参数", "数据增益必须为数值。", MB_OK|MB_ICONERROR)
 			return false
 		}
 	}
+	nextDisplayMode := renderDisplayMode
 	if pc.displayMode != 0 {
 		r, _, _ := pSendMessageW.Call(pc.displayMode, CB_GETCURSEL, 0, 0)
 		if int(r) >= 0 && int(r) < len(displayModeNames) {
-			renderDisplayMode = segy.DisplayMode(r)
+			nextDisplayMode = segy.DisplayMode(r)
 		}
 	}
-	useLimits = pc.limit != 0 && isChecked(pc.limit)
-	if useLimits {
-		lo, e1 := strconv.ParseFloat(getText(pc.minEdit), 64)
-		hi, e2 := strconv.ParseFloat(getText(pc.maxEdit), 64)
+	limited := pc.limit != 0 && isChecked(pc.limit)
+	lo, hi := limitMin, limitMax
+	if limited {
+		var e1, e2 error
+		lo, e1 = poststackParamNumber(getText(pc.minEdit), false)
+		hi, e2 = poststackParamNumber(getText(pc.maxEdit), false)
 		if e1 != nil || e2 != nil || hi <= lo {
 			message(paramHwnd, "参数", "限制范围必须满足：最大值 > 最小值。", MB_OK|MB_ICONERROR)
 			return false
 		}
-		limitMin, limitMax = lo, hi
 	}
-	rerender()
-	if compareHwnd != 0 {
-		refreshCompareGainOrLimits()
+	wave, err := poststackParamWaveDraft()
+	if err != nil {
+		message(paramHwnd, "参数", err.Error(), MB_OK|MB_ICONERROR)
+		return false
 	}
-	if volumeHwnd != 0 {
-		refreshVolumeGainOrLimits()
+	limitDirty := pc.preferGainRange || limited != pc.limitInitialOn || limited && (getText(pc.minEdit) != pc.limitInitial[0] || getText(pc.maxEdit) != pc.limitInitial[1])
+	if err = poststackSubmitParamSurface(limited, lo, hi, limitDirty); err != nil {
+		message(paramHwnd, "参数", err.Error(), MB_OK|MB_ICONERROR)
+		return false
 	}
+	if paramOwner != compareHwnd || compareMode == 2 || pc.surfaceIdentity == "" {
+		useLimits, limitMin, limitMax = limited, lo, hi
+	} else if limitDirty {
+		useLimits = false
+	}
+	oldWave := poststackWaveDisplay
+	rasterChanged := nextDisplayMode != renderDisplayMode
+	renderDisplayMode = nextDisplayMode
+	poststackApplyWaveDisplay(wave)
+	if paramOwner == compareHwnd && compareMode != 2 && nextGain == gainPercent && !rasterChanged && !limitDirty {
+		if oldWave.rowsKey() != wave.rowsKey() {
+			renderCompareLine()
+		} else {
+			invalidateCompareBase()
+		}
+	} else {
+		setDisplayGain(nextGain, true)
+	}
+	pUpdateWindow.Call(paramOwner)
+	poststackBindParamSurface()
+	pc.waveUI.resetDraft = false
+	poststackSyncParamModes()
+	pc.preferGainRange = false
 	return true
 }
 func isChecked(h uintptr) bool {
 	r, _, _ := pSendMessageW.Call(h, BM_GETCHECK, 0, 0)
 	return r == BST_CHECKED
-}
-
-func showMarkWindow() {
-	if sf == nil {
-		return
-	}
-	if markHwnd != 0 {
-		pSetForeground.Call(markHwnd)
-		return
-	}
-	h, _, _ := pCreateWindowExW.Call(1, uintptr(unsafe.Pointer(u16("Limage64Mark"))), uintptr(unsafe.Pointer(u16("色标"))), WS_POPUP|WS_CAPTION|WS_SYSMENU,
-		uintptr(CW_USEDEFAULT), uintptr(CW_USEDEFAULT), 132, 420, hwnd, 0, 0, 0)
-	if h == 0 {
-		return
-	}
-	markHwnd = h
-	createCtrl(h, "BUTTON", "缺省颜色设置", WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON, 32, 350, 85, 26, IDM_RESETCOL)
-	pShowWindow.Call(h, SW_SHOW)
-	pUpdateWindow.Call(h)
-}
-func paintMark(h uintptr) {
-	var ps PAINTSTRUCT
-	hdc, _, _ := pBeginPaint.Call(h, uintptr(unsafe.Pointer(&ps)))
-	pal := currentPalette()
-	w, hg := 25, 313
-	px := make([]byte, w*hg*4)
-	for y := 0; y < hg; y++ {
-		idx := int(math.Round(float64(y) * 255 / float64(hg-1)))
-		c := pal[idx]
-		for x := 0; x < w; x++ {
-			j := (y*w + x) * 4
-			px[j] = c.b
-			px[j+1] = c.g
-			px[j+2] = c.r
-		}
-	}
-	bmi := BITMAPINFO{Header: BITMAPINFOHEADER{Size: uint32(unsafe.Sizeof(BITMAPINFOHEADER{})), Width: int32(w), Height: -int32(hg), Planes: 1, BitCount: 32, Compression: BI_RGB, SizeImage: uint32(len(px))}}
-	pStretchDIBits.Call(hdc, 24, 16, uintptr(w), uintptr(hg), 0, 0, uintptr(w), uintptr(hg), uintptr(unsafe.Pointer(&px[0])), uintptr(unsafe.Pointer(&bmi)), DIB_RGB_COLORS, SRCCOPY)
-	draw := func(y int, s string) {
-		r := RECT{Left: 54, Top: int32(y), Right: 124, Bottom: int32(y + 18)}
-		pDrawTextW.Call(hdc, uintptr(unsafe.Pointer(u16(s))), uintptr(^uint32(0)), uintptr(unsafe.Pointer(&r)), DT_LEFT|DT_VCENTER|DT_SINGLELINE)
-	}
-	draw(10, fmt.Sprintf("%.5g", lastStats.MapMax))
-	draw(162, "0")
-	draw(311, fmt.Sprintf("%.5g", lastStats.MapMin))
-	pEndPaint.Call(h, uintptr(unsafe.Pointer(&ps)))
 }
 
 func cyclePalette(delta int) {
@@ -1522,6 +1553,7 @@ func cyclePalette(delta int) {
 	if comboColor != 0 {
 		pSendMessageW.Call(comboColor, CB_SETCURSEL, uintptr(paletteIndex), 0)
 	}
+	seismicReplacePalette(hwnd, mainDisplayKey, currentPalette())
 	applyPalette()
 	if sf != nil {
 		setStatusBase(fmt.Sprintf(" Range %.6g .. %.6g   Display %.6g .. %.6g   Gain %.0f%%   Palette: %s", lastStats.ObservedMin, lastStats.ObservedMax, lastStats.MapMin, lastStats.MapMax, gainPercent, paletteNames[paletteIndex]))
@@ -1529,20 +1561,23 @@ func cyclePalette(delta int) {
 }
 
 func changeGainPercent(delta float64) {
-	if sf == nil {
+	if sf == nil && compareAPath == "" {
 		return
 	}
 	// Exact shortcut direction and step recovered from FormKeyDown at
 	// 0x4079D0: Q adds 1.0, W subtracts 1.0. The legacy display
 	// algorithm treats this value as symmetric percentile clipping.
-	v := math.Round(gainPercent) + delta
+	setDisplayGain(math.Round(gainPercent)+delta, false)
+}
+
+func setDisplayGain(v float64, refreshEvenIfUnchanged bool) {
 	if v < 0 {
 		v = 0
 	}
 	if v > 49 {
 		v = 49
 	}
-	if v == gainPercent {
+	if v == gainPercent && !refreshEvenIfUnchanged {
 		return
 	}
 	gainPercent = v
@@ -1586,18 +1621,24 @@ func wndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				r, _, _ := pSendMessageW.Call(comboColor, CB_GETCURSEL, 0, 0)
 				if int(r) >= 0 && int(r) < len(paletteNames) {
 					paletteIndex = int(r)
+					seismicReplacePalette(hwnd, mainDisplayKey, currentPalette())
 					applyPalette()
 					setStatusBase(fmt.Sprintf(" Range %.6g .. %.6g   Display %.6g .. %.6g   Gain %.0f%%   Palette: %s", lastStats.ObservedMin, lastStats.ObservedMax, lastStats.MapMin, lastStats.MapMax, gainPercent, paletteNames[paletteIndex]))
 				}
 			}
 		case ID_MARK:
-			showMarkWindow()
+			if sf != nil && !displayOpenToolbarColor(h, mainDisplayKey) {
+				pUpdateWindow.Call(h)
+				if !displayOpenToolbarColor(h, mainDisplayKey) {
+					setStatusBase("请等待剖面绘制完成后打开色标设置。")
+				}
+			}
 		case ID_DATA:
 			if sf != nil {
-				message(hwnd, "数据信息", sf.Info.String()+fmt.Sprintf("\n\nCurrent display traces: %d - %d (step %d)\nSamples: %d - %d\nObserved range: %.8g .. %.8g\nDisplay gain: %.0f%%", lastStats.TraceStart+1, lastStats.TraceEnd+1, lastStats.TraceStep, lastStats.SampleStart, lastStats.SampleEnd, lastStats.ObservedMin, lastStats.ObservedMax, gainPercent), MB_OK|MB_ICONINFORMATION)
+				message(hwnd, "查看数据信息", "A · 文件信息\n"+sf.Info.String()+fmt.Sprintf("\n\n当前可见道：%d–%d（步长 %d）\n样点：%d–%d\n显示范围：%.8g … %.8g\n显示增益：%.0f%%", lastStats.TraceStart+1, lastStats.TraceEnd+1, lastStats.TraceStep, lastStats.SampleStart, lastStats.SampleEnd, lastStats.ObservedMin, lastStats.ObservedMax, gainPercent), MB_OK|MB_ICONINFORMATION)
 			}
 		case ID_PARAMS:
-			showParamDialog()
+			showParamDialog(h)
 		case ID_ORIGIN:
 			resetDisplay()
 		case ID_FIXED:
@@ -1632,12 +1673,36 @@ func wndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			message(hwnd, "About "+APP_NAME, APP_NAME+"  v"+APP_VERSION+"\nSeismic Visualization, Reconstruction & Enhancement\n震铸地震数据处理平台\n\nNative Windows x64 SEG-Y visualization, QC, reconstruction and enhancement workspace.\n\nProject: "+APP_PROJECT_URL+"\n\n"+licenseSummary(), MB_OK|MB_ICONINFORMATION)
 		}
 		return 0
+	case WM_KEYDOWN:
+		if wParam == VK_ESCAPE && displayNavigationCancel(h) {
+			return 0
+		}
+		if wParam == VK_ESCAPE && zoomMode {
+			setZoomMode(false)
+			return 0
+		}
+	case 0x0215, 0x001F: // WM_CAPTURECHANGED, WM_CANCELMODE
+		displayNavigationCancel(h)
+	case 0x0006: // WM_ACTIVATE
+		if uint16(wParam) == 0 {
+			displayNavigationCancel(h)
+		}
 	case WM_SETCURSOR:
+		if uint16(lParam) == 1 && wParam == h && displayNavigationCursor(h) {
+			return 1
+		}
 		if zoomMode && crossCursor != 0 {
 			pSetCursor.Call(crossCursor)
 			return 1
 		}
 	case WM_LBUTTONDOWN:
+		mx, my := mousePoint(lParam)
+		if displayNavigationBegin(h, mx, my) {
+			return 0
+		}
+		if wParam&8 != 0 && sf != nil && pointInImage(mx, my) {
+			return 0 // reserve the first native click for Ctrl+double-click
+		}
 		if zoomMode && sf != nil {
 			mx, my := mousePoint(lParam)
 			if pointInImage(mx, my) {
@@ -1654,6 +1719,9 @@ func wndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 	case WM_MOUSEMOVE:
 		mx, my := mousePoint(lParam)
+		if displayNavigationMove(h, mx, my) || (!zoomDragging && displayNavigationHover(h, mx, my)) {
+			return 0
+		}
 		if zoomDragging {
 			x, y, w, hh := imageArea()
 			zoomCurrentX = clampInt(mx, x, x+w-1)
@@ -1663,6 +1731,10 @@ func wndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		updateMouseStatus(mx, my)
 		return 0
 	case WM_LBUTTONUP:
+		mx, my := mousePoint(lParam)
+		if displayNavigationEnd(h, mx, my) {
+			return 0
+		}
 		if zoomDragging {
 			mx, my := mousePoint(lParam)
 			x, y, w, hh := imageArea()
@@ -1673,6 +1745,31 @@ func wndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			x0, y0, x1, y1 := zoomStartX, zoomStartY, zoomCurrentX, zoomCurrentY
 			invalidateMainImage(false)
 			applyZoomRect(x0, y0, x1, y1)
+			return 0
+		}
+	case WM_LBUTTONDBLCLK, WM_RBUTTONUP:
+		x, y := mousePoint(lParam)
+		if msg == WM_LBUTTONDBLCLK && displayNavigationDoubleClick(h, x, y) {
+			return 0
+		}
+		if displaySurfaceClick(h, x, y, msg == WM_RBUTTONUP) {
+			return 0
+		}
+		if msg == WM_LBUTTONDBLCLK && sf != nil && pointInImage(x, y) {
+			if wParam&8 == 0 {
+				resetDisplay()
+			} else if tr, sm, _, ok := coordinateAtPixel(x, y); ok {
+				ax, err := sf.ExportTraceSampleClock(tr - 1)
+				if err != nil || sm < 0 || sm >= ax.SampleCount || ax.IntervalUS <= 0 {
+					setStatusBase("单道分析：当前位置无有效物理时间样点。")
+					return 0
+				}
+				a, b := max(0, lastStats.SampleStart), min(ax.SampleCount-1, lastStats.SampleEnd)
+				showTraceAnalysisSelection(traceAnalysisSelection{Targets: []traceAnalysisTarget{{
+					Role: "A", Path: sf.Info.Path, Trace: tr - 1, SampleStart: a, SampleEnd: b, MarkerSample: sm, PhysicalWindow: true,
+					FirstUS: ax.OriginUS + int64(a)*int64(ax.IntervalUS), LastUS: ax.OriginUS + int64(b)*int64(ax.IntervalUS),
+				}}, Context: fmt.Sprintf("物理道 %d · %s", tr, formatAdaptiveTimeMS(float64(ax.OriginUS+int64(sm)*int64(ax.IntervalUS))/1000))})
+			}
 			return 0
 		}
 	case WM_EXITSIZEMOVE:
@@ -1689,13 +1786,26 @@ func wndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case WM_SIZE:
+		displayNavigationCancel(h)
 		layoutMain()
+		profileSchedulePhysicalResize(h)
 		pInvalidateRect.Call(hwnd, 0, 1)
+		return 0
+	case profileResizeMessage:
+		profileApplyPhysicalResize(h, wParam)
 		return 0
 	case WM_PAINT:
 		paintMain()
 		return 0
+	case displayDistanceReadyMessage:
+		displayDistanceReady(h)
+		return 0
 	case WM_DESTROY:
+		displayNavigationClose(h)
+		displayCloseDistance(h)
+		displayCloseOwner(h)
+		mainDisplayValues = nil
+		mainDisplayOriginMS = 0
 		if sf != nil {
 			sf.Close()
 		}
@@ -1712,19 +1822,40 @@ func wndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 }
 
 func paramWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	if h != paramHwnd {
+		r, _, _ := pDefWindowProcW.Call(h, uintptr(msg), wParam, lParam)
+		return r
+	}
 	switch msg {
 	case WM_COMMAND:
 		id := int(wParam & 0xffff)
+		if poststackWaveParamCommand(id, int((wParam>>16)&0xffff)) {
+			return 0
+		}
+		if (id == IDP_APPLY || id == IDP_OK) && !parameterDialogSourceCurrent() {
+			message(h, "参数", "剖面 A 已更换，请关闭后重新打开参数。", MB_OK|MB_ICONINFORMATION)
+			return 0
+		}
 		switch id {
+		case IDP_SIZE:
+			if int(wParam>>16&65535) == 0 && parameterDialogSourceCurrent() {
+				pUpdateWindow.Call(paramOwner)
+				if !profileOpenSizeEditor(paramOwner, poststackParamKey(paramOwner)) {
+					message(h, "显示大小", "请等当前剖面显示后再打开显示大小。", MB_OK|MB_ICONINFORMATION)
+				}
+			}
 		case IDP_LIMIT:
 			on := isChecked(pc.limit)
+			if on {
+				pc.preferGainRange = false
+			}
 			v := uintptr(0)
 			if on {
 				v = 1
 			}
 			pEnableWindow.Call(pc.minEdit, v)
 			pEnableWindow.Call(pc.maxEdit, v)
-			if on && !useLimits {
+			if on && !useLimits && paramOwner != compareHwnd {
 				setText(pc.minEdit, fmt.Sprintf("%.8g", lastStats.MapMin))
 				setText(pc.maxEdit, fmt.Sprintf("%.8g", lastStats.MapMax))
 			}
@@ -1740,19 +1871,35 @@ func paramWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			applyParamValues()
 		case IDP_OK:
 			if applyParamValues() {
-				pDestroyWindow.Call(h)
+				closeOwnedSettingsWindow(h, paramOwner)
 			}
 		case IDP_CANCEL:
-			pDestroyWindow.Call(h)
-		case IDP_WIGGLE:
-			if isChecked(pc.wiggle) {
-				message(h, "显示方式", "请在“波形显示”页选择：快速像素 / 平滑插值 / 自适应。", MB_OK|MB_ICONINFORMATION)
-			}
+			closeOwnedSettingsWindow(h, paramOwner)
+		case IDP_PLOT_TYPE:
+			poststackSyncParamModes()
+		case IDP_GAIN_RANGE:
+			pc.preferGainRange = true
+			pSendMessageW.Call(pc.limit, BM_SETCHECK, 0, 0)
+			pEnableWindow.Call(pc.minEdit, 0)
+			pEnableWindow.Call(pc.maxEdit, 0)
 		}
 		return 0
 	case WM_NOTIFY:
+		if lParam == 0 {
+			break
+		}
 		n := (*NMHDR)(unsafe.Pointer(lParam))
 		if n.Code == TCN_SELCHANGE {
+			if n.HwndFrom == pc.waveUI.tabs {
+				if r := poststackTabSelection(pc.waveUI.tabs); r >= 0 && r < len(pc.waveUI.pages) {
+					pc.waveUI.page = r
+					showPoststackWaveParamSection(true)
+				}
+				return 0
+			}
+			if n.HwndFrom != pc.tabs {
+				break
+			}
 			r, _, _ := pSendMessageW.Call(pc.tabs, TCM_GETCURSEL, 0, 0)
 			if int(r) >= 0 && int(r) < 3 {
 				setParamPage(int(r))
@@ -1760,46 +1907,26 @@ func paramWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 	case WM_CLOSE:
-		pDestroyWindow.Call(h)
+		closeOwnedSettingsWindow(h, paramOwner)
 		return 0
 	case WM_DESTROY:
-		paramHwnd = 0
+		paramHwnd, paramOwner = 0, 0
+		paramCompareA, paramLegacyA = "", nil
 		pc = paramControls{}
-		if paramOwner != 0 {
-			pEnableWindow.Call(paramOwner, 1)
-			pSetForeground.Call(paramOwner)
-		}
-		paramOwner = 0
 		return 0
 	}
 	r, _, _ := pDefWindowProcW.Call(h, uintptr(msg), wParam, lParam)
 	return r
 }
-func markWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
-	switch msg {
-	case WM_COMMAND:
-		if int(wParam&0xffff) == IDM_RESETCOL {
-			paletteIndex = 2
-			comparePaletteIndex = 2
-			pSendMessageW.Call(comboColor, CB_SETCURSEL, 2, 0)
-			if cc.palette != 0 {
-				pSendMessageW.Call(cc.palette, CB_SETCURSEL, 2, 0)
-			}
-			applyPalette()
-			return 0
-		}
-	case WM_PAINT:
-		paintMark(h)
-		return 0
-	case WM_CLOSE:
-		pDestroyWindow.Call(h)
-		return 0
-	case WM_DESTROY:
-		markHwnd = 0
-		return 0
+
+func parameterDialogSourceCurrent() bool {
+	if paramOwner == 0 {
+		return false
 	}
-	r, _, _ := pDefWindowProcW.Call(h, uintptr(msg), wParam, lParam)
-	return r
+	if paramOwner == compareHwnd {
+		return paramCompareA != "" && paramCompareA == compareAPath
+	}
+	return paramOwner == hwnd && paramLegacyA != nil && paramLegacyA == sf
 }
 
 //go:embed limage.ico
@@ -1915,9 +2042,10 @@ func main() {
 	limageIconSmall = loadEmbeddedLimageIcon(16)
 	registerClass("Limage64Reconstructed", syscall.NewCallback(wndProc), COLOR_WINDOW+1, hinst, cursor)
 	registerClass("Limage64Param", syscall.NewCallback(paramWndProc), COLOR_BTNFACE+1, hinst, cursor)
-	registerClass("Limage64Mark", syscall.NewCallback(markWndProc), COLOR_BTNFACE+1, hinst, cursor)
 	registerClass("Limage64Load", syscall.NewCallback(loadWndProc), COLOR_BTNFACE+1, hinst, cursor)
 	registerClass("Limage64Compare", syscall.NewCallback(compareWndProc), COLOR_BTNFACE+1, hinst, cursor)
+	registerClass("SeisForge64Cadzow", syscall.NewCallback(cadzowWndProc), COLOR_BTNFACE+1, hinst, cursor)
+	registerClass("SeisForgeAlgorithmLog", syscall.NewCallback(algorithmLogWndProc), COLOR_BTNFACE+1, hinst, cursor)
 	registerClass("Limage64Volume", syscall.NewCallback(volumeWndProc), COLOR_BTNFACE+1, hinst, cursor)
 	registerClass("Limage64Crooked", syscall.NewCallback(crookedWndProc), COLOR_WINDOW+1, hinst, cursor)
 	registerClass("Limage64Pseudo3D", syscall.NewCallback(pseudoWndProc), COLOR_WINDOW+1, hinst, cursor)
@@ -1961,10 +2089,19 @@ func main() {
 			break
 		}
 		observePrestackCompareControlKey(m.Hwnd, m.Message, m.WParam)
+		if annotationPreTranslate(&m) || attributePreTranslate(&m) || attributeViewKeyMessage(&m) || translateDisplayEditorMessage(&m) || translateCompareGeometryDialogMessage(&m) || translateAlgorithmDialogMessage(&m) || translatePoststackSpectrumMessage(&m) || translateNumericalExportMessage(&m) {
+			continue
+		}
 		// These windows are reconstructed as ordinary top-level Win32 windows,
 		// not dialog resources. Intercept Enter/Esc here so the behavior matches
 		// the original VCL dialogs even while an EDIT control has keyboard focus.
 		if m.Message == WM_KEYDOWN {
+			if translateProfileCompareTabShortcut(m.Hwnd, m.WParam) {
+				continue
+			}
+			if translatePoststackToolEscape(m.Hwnd, compareHwnd, m.WParam) || translatePoststackToolEscape(m.Hwnd, hwnd, m.WParam) {
+				continue
+			}
 			// Numeric fields in the 3-D export dialog must accept the physical
 			// numeric keypad reliably.  In particular, NumPad-1 becomes VK_END
 			// when NumLock is off, which previously looked like a "dead" key in
@@ -1988,24 +2125,8 @@ func main() {
 			}
 			// Compare-window shortcuts are a separate top-level window, so they
 			// must be intercepted explicitly rather than via the main-window tree.
-			if compareHwnd != 0 {
-				child, _, _ := pIsChild.Call(compareHwnd, m.Hwnd)
-				if m.Hwnd == compareHwnd || child != 0 {
-					switch m.WParam {
-					case VK_Q:
-						changeGainPercent(1)
-						continue
-					case VK_W:
-						changeGainPercent(-1)
-						continue
-					case VK_E:
-						cycleComparePalette(1)
-						continue
-					case VK_R:
-						cycleComparePalette(-1)
-						continue
-					}
-				}
+			if translatePoststackDisplayShortcut(m.Hwnd, compareHwnd, m.WParam, cycleComparePalette) {
+				continue
 			}
 			if pseudoHwnd != 0 {
 				// Keep pseudo-3D shortcuts active while its ListView, buttons or
@@ -2065,24 +2186,8 @@ func main() {
 			// Main-view shortcuts recovered from the original FormKeyDown routine.
 			// Q/W = gain +1/-1%; E/R = next/previous color map. Do not
 			// steal these keys while a modal reconstructed dialog is active.
-			if loadHwnd == 0 && paramHwnd == 0 && markHwnd == 0 && sf != nil {
-				child, _, _ := pIsChild.Call(hwnd, m.Hwnd)
-				if m.Hwnd == hwnd || child != 0 {
-					switch m.WParam {
-					case VK_Q:
-						changeGainPercent(1)
-						continue
-					case VK_W:
-						changeGainPercent(-1)
-						continue
-					case VK_E:
-						cyclePalette(1)
-						continue
-					case VK_R:
-						cyclePalette(-1)
-						continue
-					}
-				}
+			if translatePoststackDisplayShortcut(m.Hwnd, hwnd, m.WParam, cyclePalette) {
+				continue
 			}
 			if loadHwnd != 0 {
 				child, _, _ := pIsChild.Call(loadHwnd, m.Hwnd)

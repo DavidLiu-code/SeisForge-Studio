@@ -131,9 +131,9 @@ func paintPrestackQC(dc uintptr) {
 	drawAxisText(dc, legend, int(content.Left), int(legendY), int(content.Right), int(legendY)+22, DT_LEFT|DT_SINGLELINE)
 	chartTop := legendY + 30
 	charts := []struct {
-		name string
-		data prestackcore.Distribution
-	}{{"Fold 分布", q.FoldDistribution}, {"Offset 分布", q.OffsetDistribution}, {"Azimuth 分布", q.AzimuthDistribution}}
+		id, name, unit string
+		data           prestackcore.Distribution
+	}{{"fold", "Fold", "道", q.FoldDistribution}, {"offset", "Offset", "", q.OffsetDistribution}, {"azimuth", "Azimuth", "°", q.AzimuthDistribution}}
 	chartBottom := content.Bottom - 25
 	if chartBottom <= chartTop+60 {
 		drawAxisText(dc, "窗口高度不足，请放大窗口以显示 QC 分布图。", int(content.Left), int(chartTop), int(content.Right), int(content.Bottom), DT_CENTER|DT_VCENTER|DT_SINGLELINE)
@@ -147,13 +147,13 @@ func paintPrestackQC(dc uintptr) {
 		for i, chart := range charts {
 			top := int(chartTop) + i*height
 			bottom := int(chartTop) + (i+1)*height - 3
-			paintPrestackDistribution(dc, chart.name, chart.data, RECT{Left: content.Left + 15, Top: int32(top), Right: content.Right - 5, Bottom: int32(bottom)})
+			paintPrestackDistribution(dc, chart.id, chart.name, chart.unit, chart.data, RECT{Left: content.Left + 15, Top: int32(top), Right: content.Right - 5, Bottom: int32(bottom)})
 		}
 	} else {
 		width := (int(content.Right-content.Left) - 10) / 3
 		for i, chart := range charts {
 			left := int(content.Left) + i*width
-			paintPrestackDistribution(dc, chart.name, chart.data, RECT{Left: int32(left), Top: chartTop, Right: int32(left + width - 8), Bottom: chartBottom})
+			paintPrestackDistribution(dc, chart.id, chart.name, chart.unit, chart.data, RECT{Left: int32(left), Top: chartTop, Right: int32(left + width - 8), Bottom: chartBottom})
 		}
 	}
 }
@@ -173,40 +173,45 @@ func prestackQCReport() prestackcore.QCReport {
 	return report
 }
 
-func paintPrestackDistribution(dc uintptr, name string, d prestackcore.Distribution, r RECT) {
+func paintPrestackDistribution(dc uintptr, id, name, unit string, d prestackcore.Distribution, r RECT) {
 	if r.Bottom-r.Top < 50 || r.Right-r.Left < 70 {
 		return
 	}
-	drawAxisText(dc, name, int(r.Left), int(r.Top), int(r.Right), int(r.Top)+23, DT_CENTER|DT_SINGLELINE)
-	r.Top += 32
-	r.Bottom -= 25
+	drawAxisText(dc, name+" 分布", int(r.Left), int(r.Top), int(r.Right), int(r.Top)+21, DT_CENTER|DT_SINGLELINE)
+	r.Left += 52
+	r.Top += 29
+	r.Right -= 5
+	r.Bottom -= 40
+	if r.Right-r.Left < 10 || r.Bottom-r.Top < 10 {
+		return
+	}
 	if len(d.Bins) == 0 {
 		drawAxisText(dc, "无有效数据", int(r.Left), int(r.Top), int(r.Right), int(r.Bottom), DT_CENTER|DT_SINGLELINE)
 		return
 	}
-	maxCount := 1
+	maxCount := 0
 	for _, b := range d.Bins {
 		maxCount = maxInt(maxCount, maxInt(b.Count, b.CurrentCount))
 	}
+	xBase := makeChartAxis("value", name, unit, d.Min, d.Max, false)
+	yBase := makeChartAxis("count", "数量", "", 0, float64(maxCount), false)
+	yBase.View.Min = 0
+	xAxis, yAxis := registerChartAxes(prestackHwnd, "prestack/qc/"+id, name+" 分布", prestackChartIdentity, r, xBase, yBase)
 	saved, _, _ := pSaveDC.Call(dc)
-	pIntersectClipRect.Call(dc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom))
+	pIntersectClipRect.Call(dc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right+1), uintptr(r.Bottom+1))
 	blue, _, _ := pCreateSolidBrush.Call(0x00DFA060)
 	orange, _, _ := pCreateSolidBrush.Call(0x0068A5ED)
 	defer func() { pDeleteObject.Call(blue); pDeleteObject.Call(orange) }()
-	for i, b := range d.Bins {
-		left := r.Left + int32(i)*(r.Right-r.Left)/int32(len(d.Bins))
-		right := r.Left + int32(i+1)*(r.Right-r.Left)/int32(len(d.Bins))
-		bar := RECT{Left: left, Right: maxInt32(left+1, right-1), Top: r.Bottom - int32(b.Count)*(r.Bottom-r.Top)/int32(maxCount), Bottom: r.Bottom}
-		pFillRect.Call(dc, uintptr(unsafe.Pointer(&bar)), blue)
-		if b.CurrentCount > 0 {
-			bar.Top = r.Bottom - int32(b.CurrentCount)*(r.Bottom-r.Top)/int32(maxCount)
-			bar.Right = maxInt32(left+1, left+(right-left)/2)
+	for _, b := range d.Bins {
+		if bar, ok := qcDisplayBar(r, xAxis, yAxis, b.Min, b.Max, b.Count, false); ok {
+			pFillRect.Call(dc, uintptr(unsafe.Pointer(&bar)), blue)
+		}
+		if bar, ok := qcDisplayBar(r, xAxis, yAxis, b.Min, b.Max, b.CurrentCount, true); ok {
 			pFillRect.Call(dc, uintptr(unsafe.Pointer(&bar)), orange)
 		}
 	}
 	pRestoreDC.Call(dc, saved)
-	drawAxisText(dc, fmt.Sprintf("%.5g", d.Min), int(r.Left), int(r.Bottom)+3, int(r.Left)+110, int(r.Bottom)+23, DT_LEFT|DT_SINGLELINE)
-	drawAxisText(dc, fmt.Sprintf("%.5g", d.Max), int(r.Right)-110, int(r.Bottom)+3, int(r.Right), int(r.Bottom)+23, DT_RIGHT|DT_SINGLELINE)
+	displayDrawAxes(dc, r, xAxis, yAxis)
 }
 
 func exportPrestackQC() {

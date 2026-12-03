@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/DavidLiu-code/SeisForge-Studio/internal/poststack"
 	"github.com/DavidLiu-code/SeisForge-Studio/internal/segy"
 	"github.com/DavidLiu-code/SeisForge-Studio/internal/segyanalysis"
 )
@@ -57,6 +59,7 @@ const (
 	traceLVMInsertItemW          = 0x104D
 	traceLVMSetItemW             = 0x104C
 	traceLVMInsertColumnW        = 0x1061
+	traceLVMSetColumnW           = 0x1060
 	traceLVSReport               = 0x0001
 	traceLVSSingleSel            = 0x0004
 	traceLVSShowSelAlways        = 0x0008
@@ -90,14 +93,16 @@ var (
 )
 
 type traceAnalysisControls struct {
-	source, number, prev, next, goTo uintptr
-	window, scale                    uintptr
-	copy, close, tabs                uintptr
-	textHeaderLabel, textHeader      uintptr
-	encodingLabel, encoding          uintptr
-	headerSubTabs, headerSummary     uintptr
-	headerText, traceSummary         uintptr
-	binaryTable, traceTable          traceHeaderTableControls
+	source, number, prev, next, goTo      uintptr
+	sourceLabel, numberLabel, windowLabel uintptr
+	window, scale                         uintptr
+	copy, close, tabs                     uintptr
+	textHeaderLabel, textHeader           uintptr
+	encodingLabel, encoding               uintptr
+	headerSubTabs, headerSummary          uintptr
+	headerText, traceSummary              uintptr
+	binaryTable, traceTable               traceHeaderTableControls
+	scientific                            traceScientificControls
 }
 
 type traceHeaderLVColumn struct {
@@ -138,25 +143,48 @@ type traceHeaderTableControls struct {
 }
 
 type traceAnalysisFileResult struct {
-	target       traceAnalysisTarget
-	info         segy.Info
-	textHeaders  []segy.TextHeader
-	binaryHeader segy.BinaryHeader
-	traceHeader  segy.TraceHeader
-	sampleStart  int
-	sampleEnd    int
-	samples      []float64
-	stats        segyanalysis.TraceStats
-	spectrum     segyanalysis.Spectrum
-	headerError  string
-	waveError    string
-	spectrumErr  string
+	target           traceAnalysisTarget
+	info             segy.Info
+	sourceModifiedNS int64
+	timeOriginUS     float64 // origin of the source (A-relative for generated B) sample axis
+	textHeaders      []segy.TextHeader
+	binaryHeader     segy.BinaryHeader
+	traceHeader      segy.TraceHeader
+	sampleStart      int
+	sampleEnd        int
+	sampleIntervalUS int // science analysis may use an explicit per-trace sampling interval
+	samples          []float64
+	stats            segyanalysis.TraceStats
+	spectrum         segyanalysis.Spectrum
+	headerError      string
+	waveError        string
+	spectrumErr      string
+	manualScopeEmpty bool // readable trace/axis but no real sample in the requested interval
+}
+
+func (r traceAnalysisFileResult) analysisIntervalUS() int {
+	if r.sampleIntervalUS > 0 {
+		return r.sampleIntervalUS
+	}
+	return r.info.SampleIntervalUS
+}
+
+func traceAnalysisHeaderAxis(info segy.Info, header segy.TraceHeader) (count, dt int) {
+	count, dt = info.SamplesPerTrace, info.SampleIntervalUS
+	if header.SampleCount > 0 {
+		count = min(count, header.SampleCount)
+	}
+	if header.SampleIntervalUS > 0 {
+		dt = header.SampleIntervalUS
+	}
+	return
 }
 
 type traceAnalysisSeries struct {
 	role         string
 	sampleStart  int
 	dtUS         int
+	timeOriginUS float64
 	markerSample int
 	samples      []float64
 	stats        segyanalysis.TraceStats
@@ -166,10 +194,26 @@ type traceAnalysisSeries struct {
 
 type traceAnalysisResult struct {
 	generation int64
+	owner      uintptr
+	version    tracePoststackVersion
 	selection  traceAnalysisSelection
 	files      []traceAnalysisFileResult
 	series     []traceAnalysisSeries
 	diffNote   string
+	snapshot   *segyanalysis.TraceSnapshot
+}
+
+func (r *traceAnalysisResult) manualWindowHasNoSamples() bool {
+	if r.selection.Window.mode != traceAnalysisManual || r.snapshot == nil ||
+		len(r.snapshot.Series) != 0 || len(r.files) == 0 {
+		return false
+	}
+	for _, f := range r.files {
+		if !f.manualScopeEmpty {
+			return false // A read/axis failure is not an intentionally empty view.
+		}
+	}
+	return true
 }
 
 var (
@@ -178,8 +222,10 @@ var (
 	traceAnalysisSelectionCurrent traceAnalysisSelection
 	traceAnalysisCurrent          *traceAnalysisResult
 	traceAnalysisGeneration       int64
-	traceAnalysisUseFull          bool
-	traceAnalysisFullScale        bool
+	traceAnalysisRequestedVersion tracePoststackVersion
+	traceAnalysisCancel           context.CancelFunc
+	traceAnalysisPending          bool
+	traceAnalysisManualGeneration int64 // nonzero while a manual candidate is not yet committed
 	traceAnalysisPage             = 2
 	traceAnalysisHeaderPage       int
 	traceAnalysisFieldFilter      traceHeaderFilter
@@ -201,12 +247,16 @@ func showTraceAnalysisSelection(selection traceAnalysisSelection) {
 		return
 	}
 	traceAnalysisSelectionCurrent = cloneTraceAnalysisSelection(selection)
+	traceScientificStyle.status = ""
 	if traceAnalysisHwnd == 0 {
+		work := displayEditorWorkArea(selection.Anchor.Owner, nil)
+		dpi := displayDPI(selection.Anchor.Owner)
+		w, ht := min(work.Right-work.Left, int32(displayPixelDIP(1110, dpi))), min(work.Bottom-work.Top, int32(displayPixelDIP(720, dpi)))
+		x, y := work.Left+(work.Right-work.Left-w)/2, work.Top+(work.Bottom-work.Top-ht)/2
 		h, _, _ := pCreateWindowExW.Call(WS_EX_APPWINDOW,
 			uintptr(unsafe.Pointer(u16("Limage64TraceAnalysis"))),
 			uintptr(unsafe.Pointer(u16(APP_NAME+" - SEG-Y 文件分析"))),
-			WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN, uintptr(CW_USEDEFAULT), uintptr(CW_USEDEFAULT),
-			1120, 780, 0, 0, 0, 0)
+			WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN, uintptr(x), uintptr(y), uintptr(w), uintptr(ht), 0, 0, 0, 0)
 		if h == 0 {
 			return
 		}
@@ -413,30 +463,31 @@ func setTraceAnalysisFieldFilter(filter traceHeaderFilter) {
 
 func createTraceAnalysisUI() {
 	traceAnalysisUI = traceAnalysisControls{}
-	createLabel(traceAnalysisHwnd, "来源", 10, 11, 34, 20)
+	traceAnalysisUI.sourceLabel = createTraceToolbarLabel(traceAnalysisHwnd, "卷头来源")
 	traceAnalysisUI.source = createCtrl(traceAnalysisHwnd, "COMBOBOX", "", WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_HASSTRINGS, 45, 7, 150, 180, IDTRACE_SOURCE)
-	createLabel(traceAnalysisHwnd, "道号", 204, 11, 34, 20)
+	traceAnalysisUI.numberLabel = createTraceToolbarLabel(traceAnalysisHwnd, "物理道号")
 	traceAnalysisUI.number = createCtrl(traceAnalysisHwnd, "EDIT", "1", WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL, 240, 7, 72, 23, IDTRACE_NUMBER)
-	traceAnalysisUI.prev = createCtrl(traceAnalysisHwnd, "BUTTON", "上一道", WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON, 318, 7, 58, 23, IDTRACE_PREV)
-	traceAnalysisUI.next = createCtrl(traceAnalysisHwnd, "BUTTON", "下一道", WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON, 379, 7, 58, 23, IDTRACE_NEXT)
-	traceAnalysisUI.goTo = createCtrl(traceAnalysisHwnd, "BUTTON", "转到", WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON, 440, 7, 46, 23, IDTRACE_GOTO)
-	createLabel(traceAnalysisHwnd, "时间窗", 498, 11, 46, 20)
+	traceAnalysisUI.prev = traceScientificButton(IDTRACE_PREV, poststackGlyphPrevious, "上一道", "选择剖面上一道")
+	traceAnalysisUI.next = traceScientificButton(IDTRACE_NEXT, poststackGlyphNext, "下一道", "选择剖面下一道")
+	traceAnalysisUI.goTo = traceScientificButton(IDTRACE_GOTO, poststackGlyphGo, "转到", "转到所选侧物理道号（从 1 起）")
+	traceAnalysisUI.windowLabel = createTraceToolbarLabel(traceAnalysisHwnd, "分析时间窗")
 	traceAnalysisUI.window = createCtrl(traceAnalysisHwnd, "COMBOBOX", "", WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_HASSTRINGS, 548, 7, 102, 100, IDTRACE_WINDOW)
-	for _, label := range []string{"当前可见", "完整道"} {
+	for _, label := range traceAnalysisScopeChoices {
 		pSendMessageW.Call(traceAnalysisUI.window, CB_ADDSTRING, 0, uintptr(unsafe.Pointer(u16(label))))
 	}
-	pSendMessageW.Call(traceAnalysisUI.window, CB_SETCURSEL, 0, 0)
-	createLabel(traceAnalysisHwnd, "振幅", 660, 11, 34, 20)
+	traceAnalysisManualDraft = traceAnalysisWindow.mode == traceAnalysisManual
+	pSendMessageW.Call(traceAnalysisUI.window, CB_SETCURSEL, uintptr(traceAnalysisWindow.mode), 0)
 	traceAnalysisUI.scale = createCtrl(traceAnalysisHwnd, "COMBOBOX", "", WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_HASSTRINGS, 697, 7, 104, 100, IDTRACE_SCALE)
-	for _, label := range []string{"99% 自适应", "全振幅"} {
+	for _, label := range []string{"共同自适应 P1–P99", "共同全幅自适应", "手动振幅"} {
 		pSendMessageW.Call(traceAnalysisUI.scale, CB_ADDSTRING, 0, uintptr(unsafe.Pointer(u16(label))))
 	}
-	pSendMessageW.Call(traceAnalysisUI.scale, CB_SETCURSEL, 0, 0)
-	traceAnalysisUI.copy = createCtrl(traceAnalysisHwnd, "BUTTON", "复制当前页", WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON, 813, 7, 86, 23, IDTRACE_COPY)
-	traceAnalysisUI.close = createCtrl(traceAnalysisHwnd, "BUTTON", "关闭", WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON, 904, 7, 56, 23, IDTRACE_CLOSE)
+	pSendMessageW.Call(traceAnalysisUI.scale, CB_SETCURSEL, uintptr(traceScientificStyle.mode), 0)
+	traceAnalysisUI.copy = traceScientificButton(IDTRACE_COPY, poststackGlyphCopy, "复制", "复制图形或当前卷头、道头、统计文本")
+	traceAnalysisUI.close = traceScientificButton(IDTRACE_CLOSE, poststackGlyphClose, "关闭", "关闭单道分析窗口")
+	createTraceScientificControls()
 
 	traceAnalysisUI.tabs = createCtrl(traceAnalysisHwnd, "SysTabControl32", "", WS_CHILD|WS_VISIBLE|WS_TABSTOP, 8, 38, 1090, 28, IDTRACE_TABS)
-	for index, label := range []string{"卷头", "道头", "单道分析"} {
+	for index, label := range []string{"卷头", "道头", "单道分析", "统计与范围"} {
 		item := TCITEM{Mask: TCIF_TEXT, PszText: u16(label)}
 		pSendMessageW.Call(traceAnalysisUI.tabs, TCM_INSERTITEMW, uintptr(index), uintptr(unsafe.Pointer(&item)))
 	}
@@ -475,7 +526,8 @@ func populateTraceAnalysisSourceCombo() {
 	}
 	previous, _, _ := pSendMessageW.Call(traceAnalysisUI.source, CB_GETCURSEL, 0, 0)
 	pSendMessageW.Call(traceAnalysisUI.source, 0x014B, 0, 0) // CB_RESETCONTENT
-	for _, target := range traceAnalysisSelectionCurrent.Targets {
+	targets := traceAnalysisCommittedTargets()
+	for _, target := range targets {
 		label := target.Role
 		if label == "" {
 			label = "数据"
@@ -484,65 +536,139 @@ func populateTraceAnalysisSourceCombo() {
 		pSendMessageW.Call(traceAnalysisUI.source, CB_ADDSTRING, 0, uintptr(unsafe.Pointer(u16(label))))
 	}
 	selected := int(previous)
-	if selected < 0 || selected >= len(traceAnalysisSelectionCurrent.Targets) {
+	if selected < 0 || selected >= len(targets) {
 		selected = 0
 	}
 	pSendMessageW.Call(traceAnalysisUI.source, CB_SETCURSEL, uintptr(selected), 0)
-	setText(traceAnalysisUI.number, strconv.FormatInt(traceAnalysisSelectionCurrent.Targets[selected].Trace+1, 10))
+	if len(targets) > 0 && traceAnalysisSelectionCurrent.Anchor.Owner == 0 {
+		setText(traceAnalysisUI.number, strconv.FormatInt(targets[selected].Trace+1, 10))
+	}
+}
+
+func traceAnalysisCommittedTargets() []traceAnalysisTarget {
+	if traceAnalysisCurrent != nil {
+		return traceAnalysisCurrent.selection.Targets
+	}
+	return traceAnalysisSelectionCurrent.Targets
 }
 
 func selectedTraceAnalysisIndex() int {
-	if len(traceAnalysisSelectionCurrent.Targets) == 0 {
+	targets := traceAnalysisCommittedTargets()
+	if len(targets) == 0 {
 		return -1
 	}
 	selected, _, _ := pSendMessageW.Call(traceAnalysisUI.source, CB_GETCURSEL, 0, 0)
 	index := int(selected)
-	if index < 0 || index >= len(traceAnalysisSelectionCurrent.Targets) {
+	if index < 0 || index >= len(targets) {
 		return 0
 	}
 	return index
 }
 
 func startTraceAnalysisLoad() {
-	if traceAnalysisHwnd == 0 || len(traceAnalysisSelectionCurrent.Targets) == 0 {
+	startTraceAnalysisLoadInScope(traceAnalysisWindow, false)
+}
+
+func startTraceAnalysisLoadInScope(scope traceAnalysisScope, draft bool) {
+	if traceAnalysisHwnd == 0 || (len(traceAnalysisSelectionCurrent.Targets) == 0 && traceAnalysisSelectionCurrent.Anchor.Owner == 0) {
 		return
 	}
+	traceScientificCancelGesture(traceAnalysisHwnd, true)
+	if traceAnalysisCancel != nil {
+		traceAnalysisCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	traceAnalysisCancel = cancel
+	owner := traceAnalysisHwnd
 	generation := atomic.AddInt64(&traceAnalysisGeneration, 1)
-	selection := cloneTraceAnalysisSelection(traceAnalysisSelectionCurrent)
-	useFull := traceAnalysisUseFull
-	traceAnalysisCurrent = nil
-	setText(traceAnalysisUI.headerSummary, "正在读取文件级卷头...")
-	setText(traceAnalysisUI.headerText, "正在读取文本卷头...")
-	setText(traceAnalysisUI.traceSummary, "正在读取所选道头...")
-	setTraceHeaderTableData(&traceAnalysisUI.binaryTable, nil, nil, 3201)
-	setTraceHeaderTableData(&traceAnalysisUI.traceTable, nil, nil, 1)
-	pInvalidateRect.Call(traceAnalysisHwnd, 0, 0)
+	if draft {
+		traceAnalysisManualGeneration = generation
+		traceAnalysisSetScopeFeedback("计算中", "正在按真实采样网格验证时间窗；此前分析仍然有效。")
+	} else if traceAnalysisManualGeneration != 0 {
+		traceAnalysisManualGeneration = 0
+		traceAnalysisSetScopeFeedback("", "")
+	}
+	useFull := scope.mode == traceAnalysisFull
+	selection := freezeTraceAnalysisInScope(traceAnalysisSelectionCurrent, scope)
+	version := tracePoststackVersion{SNRFormula: segyanalysis.ReferenceSNRFormulaVersion}
+	if selection.Anchor.Owner != 0 {
+		version = currentTracePoststackVersion()
+	}
+	traceAnalysisRequestedVersion = version
+	traceAnalysisPending = true
+	refreshTraceScientificUI()
+	pInvalidateRect.Call(owner, 0, 0)
 	go func() {
-		result := buildTraceAnalysisResult(generation, selection, useFull)
+		result := buildTraceAnalysisResultContext(ctx, generation, selection, useFull)
+		if result == nil || ctx.Err() != nil {
+			return
+		}
+		result.owner, result.version = owner, version
 		traceAnalysisReadyMu.Lock()
-		if generation != atomic.LoadInt64(&traceAnalysisGeneration) || traceAnalysisHwnd == 0 {
+		if generation != atomic.LoadInt64(&traceAnalysisGeneration) || ctx.Err() != nil {
 			traceAnalysisReadyMu.Unlock()
 			return
 		}
 		traceAnalysisReady[generation] = result
 		traceAnalysisReadyMu.Unlock()
-		h := traceAnalysisHwnd
-		if h != 0 {
-			pPostMessageW.Call(h, WM_TRACE_ANALYSIS_READY, uintptr(generation), 0)
+		if posted, _, _ := pPostMessageW.Call(owner, WM_TRACE_ANALYSIS_READY, uintptr(generation), 0); posted == 0 {
+			traceAnalysisReadyMu.Lock()
+			delete(traceAnalysisReady, generation)
+			traceAnalysisReadyMu.Unlock()
 		}
 	}()
 }
 
+func traceAnalysisAbortManualRequest() {
+	if traceAnalysisManualGeneration == 0 {
+		return
+	}
+	traceAnalysisManualGeneration = 0
+	traceAnalysisPending = false
+	atomic.AddInt64(&traceAnalysisGeneration, 1)
+	if traceAnalysisCancel != nil {
+		traceAnalysisCancel()
+		traceAnalysisCancel = nil
+	}
+}
+
 func buildTraceAnalysisResult(generation int64, selection traceAnalysisSelection, useFull bool) *traceAnalysisResult {
+	return buildTraceAnalysisResultContext(context.Background(), generation, selection, useFull)
+}
+
+func buildTraceAnalysisResultContext(ctx context.Context, generation int64, selection traceAnalysisSelection, useFull bool) *traceAnalysisResult {
 	result := &traceAnalysisResult{generation: generation, selection: selection, files: make([]traceAnalysisFileResult, 0, len(selection.Targets))}
+	var inputs []segyanalysis.TraceInput
 	for _, target := range selection.Targets {
-		fileResult := readTraceAnalysisTarget(target, useFull)
+		if ctx.Err() != nil {
+			return nil
+		}
+		fileResult := readTraceAnalysisTargetContext(ctx, target, useFull, selection.Anchor.Owner != 0 || selection.Attribute != nil)
+		if selection.Anchor.Owner == 0 {
+			computeLegacyTraceStats(&fileResult)
+		}
+		if len(fileResult.samples) > 0 {
+			dt := fileResult.analysisIntervalUS()
+			inputs = append(inputs, segyanalysis.TraceInput{Role: target.Role, StartUS: int64(math.Round(fileResult.timeOriginUS + float64(fileResult.sampleStart)*float64(dt))), IntervalUS: dt, Samples: fileResult.samples})
+		}
 		result.files = append(result.files, fileResult)
+		if selection.Anchor.Owner != 0 {
+			continue
+		}
 		if len(fileResult.samples) > 0 {
 			result.series = append(result.series, traceAnalysisSeries{role: target.Role, sampleStart: fileResult.sampleStart,
-				dtUS: fileResult.info.SampleIntervalUS, markerSample: target.MarkerSample, samples: fileResult.samples,
+				dtUS: fileResult.info.SampleIntervalUS, timeOriginUS: fileResult.timeOriginUS, markerSample: target.MarkerSample + target.SourceSampleOffset, samples: fileResult.samples,
 				stats: fileResult.stats, spectrum: fileResult.spectrum, spectrumErr: fileResult.spectrumErr})
 		}
+	}
+	if selection.Anchor.Owner != 0 {
+		data := segyanalysis.BuildTraceSnapshot(inputs, selection.CompareGroup)
+		result.snapshot = &data
+		result.diffNote = selection.PairNote
+		if data.ResidualNote != "" && (selection.PairNote == "" || selection.Difference) {
+			result.diffNote = data.ResidualNote
+		}
+		return result
 	}
 	if selection.Difference && len(result.files) >= 2 {
 		a, b := result.files[0], result.files[1]
@@ -553,6 +679,8 @@ func buildTraceAnalysisResult(generation int64, selection traceAnalysisSelection
 			result.diffNote = fmt.Sprintf("A-B 不可计算：采样间隔不一致（%d / %d us）", a.info.SampleIntervalUS, b.info.SampleIntervalUS)
 		case a.sampleStart != b.sampleStart || len(a.samples) != len(b.samples):
 			result.diffNote = "A-B 不可计算：当前样点窗不一致"
+		case a.timeOriginUS != b.timeOriginUS:
+			result.diffNote = "A-B 不可计算：实际时间起点不一致"
 		default:
 			difference := make([]float64, len(a.samples))
 			for index := range difference {
@@ -565,22 +693,48 @@ func buildTraceAnalysisResult(generation int64, selection traceAnalysisSelection
 				note = spectrumErr.Error()
 			}
 			result.series = append(result.series, traceAnalysisSeries{role: "A-B", sampleStart: a.sampleStart,
-				dtUS: a.info.SampleIntervalUS, markerSample: a.target.MarkerSample, samples: difference,
+				dtUS: a.info.SampleIntervalUS, timeOriginUS: a.timeOriginUS, markerSample: a.target.MarkerSample + a.target.SourceSampleOffset, samples: difference,
 				stats: stats, spectrum: spectrum, spectrumErr: note})
 		}
 	}
+	data := segyanalysis.BuildTraceSnapshot(inputs, selection.Difference && result.diffNote == "")
+	result.snapshot = &data
 	return result
 }
 
 func readTraceAnalysisTarget(target traceAnalysisTarget, useFull bool) traceAnalysisFileResult {
+	r := readTraceAnalysisTargetContext(context.Background(), target, useFull, false)
+	computeLegacyTraceStats(&r)
+	return r
+}
+
+func computeLegacyTraceStats(r *traceAnalysisFileResult) {
+	if len(r.samples) == 0 {
+		return
+	}
+	r.stats = segyanalysis.ComputeTraceStats(r.samples)
+	var err error
+	if r.spectrum, err = segyanalysis.ComputeTraceSpectrum(r.samples, r.info.SampleIntervalUS); err != nil {
+		r.spectrumErr = err.Error()
+	}
+}
+
+func readTraceAnalysisTargetContext(ctx context.Context, target traceAnalysisTarget, useFull, useTraceAxis bool) traceAnalysisFileResult {
 	result := traceAnalysisFileResult{target: target}
-	reader, err := segy.Open(target.Path)
+	reader, err := openPoststackCompareSource(target.Path)
 	if err != nil {
 		result.headerError, result.waveError = err.Error(), err.Error()
 		return result
 	}
 	defer reader.Close()
 	result.info = reader.Info
+	if info, statErr := reader.SourceFileInfo(); statErr == nil {
+		result.sourceModifiedNS = info.ModTime().UnixNano()
+	}
+	sourceUnchanged := func() bool {
+		source, err := viewFilterSourceIdentity(reader, target.Path, nil)
+		return err == nil && (result.sourceModifiedNS == 0 || source.ModTime().UnixNano() == result.sourceModifiedNS)
+	}
 	result.binaryHeader, err = reader.ReadBinaryHeader()
 	if err != nil {
 		result.headerError = err.Error()
@@ -598,26 +752,93 @@ func readTraceAnalysisTarget(target traceAnalysisTarget, useFull bool) traceAnal
 		result.waveError = err.Error()
 		return result
 	}
-	start, end := target.SampleStart, target.SampleEnd
-	if useFull {
-		start, end = 0, reader.Info.SamplesPerTrace-1
-	}
-	start = clampInt(start, 0, reader.Info.SamplesPerTrace-1)
-	end = clampInt(end, start, reader.Info.SamplesPerTrace-1)
-	result.sampleStart, result.sampleEnd = start, end
-	if reader.Info.FormatCode == 4 {
-		result.waveError = "样点格式码 4（带增益定点数）暂不支持波形解码；卷头和道头仍可查看"
-		return result
-	}
-	result.samples, err = reader.ReadTraceWindow(target.Trace, start, end)
+	originUS, err := reader.TraceTimeOriginUS(target.Trace)
 	if err != nil {
 		result.waveError = err.Error()
 		return result
 	}
-	result.stats = segyanalysis.ComputeTraceStats(result.samples)
-	result.spectrum, err = segyanalysis.ComputeTraceSpectrum(result.samples, reader.Info.SampleIntervalUS)
+	count, dt := reader.Info.SamplesPerTrace, reader.Info.SampleIntervalUS
+	if useTraceAxis {
+		count, dt = traceAnalysisHeaderAxis(reader.Info, result.traceHeader)
+		// Leave Info and both headers unchanged for the file/header pages.
+		result.sampleIntervalUS = dt
+	}
+	if reader.Info.FormatCode == 4 {
+		result.waveError = "样点格式码 4（带增益定点数）暂不支持波形解码；卷头和道头仍可查看"
+		return result
+	}
+	start, end := target.SampleStart, target.SampleEnd
+	if useFull {
+		start, end = 0, count-1
+	} else if target.WindowUnavailable {
+		result.waveError = "主剖面所选时间窗在此道没有样点"
+		return result
+	} else if target.PhysicalWindow {
+		if dt <= 0 || count <= 0 {
+			result.waveError = "采样间隔或样点数无效"
+			return result
+		}
+		var ok bool
+		start, end, ok = traceAnalysisSampleIndices(originUS, target.FirstUS, target.LastUS, dt, count)
+		if !ok {
+			result.waveError = "该道与主剖面时间窗没有重叠"
+			if target.ManualWindow {
+				result.waveError = "该道在手动分析时间窗内没有真实样点"
+				if !sourceUnchanged() {
+					result.waveError = "读取期间数据源已改变"
+					return result
+				}
+				result.manualScopeEmpty = true
+			}
+			return result
+		}
+	}
+	if useTraceAxis && (count <= 0 || start >= count || end < max(0, start)) {
+		result.waveError = "所选时间窗在此道没有样点"
+		return result
+	}
+	start = clampInt(start, 0, count-1)
+	end = clampInt(end, start, count-1)
+	// Read B's local sample window, but carry its immutable A-relative axis
+	// into waveform time, marker placement, and A-B compatibility. Never look
+	// up the currently selected result here: the UI may have changed meanwhile.
+	if target.SourceSampleOffset < 0 || target.SourceSampleOffset > int(^uint(0)>>1)-end ||
+		(target.MarkerSample >= 0 && target.SourceSampleOffset > int(^uint(0)>>1)-target.MarkerSample) {
+		result.waveError = "无效的生成结果样点坐标偏移"
+		return result
+	}
+	result.sampleStart, result.sampleEnd = start+target.SourceSampleOffset, end+target.SourceSampleOffset
+	result.timeOriginUS = float64(originUS) - float64(target.SourceSampleOffset)*float64(dt)
+	if !useFull && len(target.FrozenSamples) == end-start+1 {
+		result.samples = target.FrozenSamples
+	} else if target.IsFiltered {
+		var whole []float64
+		traceGraphFileReads.Add(1)
+		whole, err = reader.ReadTraceWindow(target.Trace, 0, count-1)
+		if err == nil {
+			result.samples, err = poststack.FilterTraceWindow(ctx, whole, dt, target.Bandpass, start, end)
+		}
+	} else if target.Filtered != nil {
+		result.samples, err = target.Filtered.read(target.Trace, start, end)
+		if err != nil && useFull {
+			err = fmt.Errorf("完整道不在已滤波的显示窗内；请选择「当前可见」")
+		}
+	} else {
+		traceGraphFileReads.Add(1)
+		result.samples, err = reader.ReadTraceWindow(target.Trace, start, end)
+	}
 	if err != nil {
-		result.spectrumErr = err.Error()
+		result.waveError = err.Error()
+		return result
+	}
+	if len(target.FrozenSamples) == 0 {
+		// Source checks include the open handle and its current name, preventing
+		// a replaced B from being associated with a completed older snapshot.
+		if !sourceUnchanged() {
+			result.samples = nil
+			result.waveError = "读取期间数据源已改变"
+			return result
+		}
 	}
 	return result
 }
@@ -627,13 +848,55 @@ func handleTraceAnalysisReady(generation int64) {
 	result := traceAnalysisReady[generation]
 	delete(traceAnalysisReady, generation)
 	traceAnalysisReadyMu.Unlock()
-	if result == nil || traceAnalysisHwnd == 0 || generation != atomic.LoadInt64(&traceAnalysisGeneration) {
+	if !traceAnalysisResultIsCurrent(result, traceAnalysisHwnd, generation, atomic.LoadInt64(&traceAnalysisGeneration), traceAnalysisRequestedVersion) {
 		return
 	}
+	if result.selection.Anchor.Owner != 0 {
+		live := currentTracePoststackVersion()
+		if live != result.version {
+			refreshScientificTraceFromCompare()
+			return
+		}
+	}
+	traceAnalysisPending = false
+	if traceAnalysisCancel != nil {
+		traceAnalysisCancel()
+		traceAnalysisCancel = nil
+	}
+	if traceAnalysisManualGeneration == generation {
+		traceAnalysisManualGeneration = 0
+		if result.snapshot == nil || (len(result.snapshot.Series) == 0 && !result.manualWindowHasNoSamples()) {
+			detail := traceScientificResultIssues(result)
+			if detail != "" {
+				detail += "；"
+			}
+			traceAnalysisSetScopeFeedback("读取失败", detail+"保留上一次有效分析。")
+			traceScientificRepaint()
+			return
+		}
+		traceAnalysisWindow = result.selection.Window
+		if result.selection.Anchor.Owner != 0 {
+			result.version = currentTracePoststackVersion()
+			traceAnalysisRequestedVersion = result.version
+		}
+		traceAnalysisSetScopeFeedback("", "")
+	}
+	traceScientificCancelGesture(traceAnalysisHwnd, true)
+	if previous := traceAnalysisCurrent; previous != nil && previous.selection.Window != result.selection.Window &&
+		(previous.selection.Window.mode == traceAnalysisManual || result.selection.Window.mode == traceAnalysisManual) {
+		traceScientificResetTimeView()
+	}
 	traceAnalysisCurrent = result
+	populateTraceAnalysisSourceCombo()
 	rebuildTraceAnalysisTextSelectors()
 	rebuildTraceAnalysisReports()
+	refreshTraceScientificUI()
 	pInvalidateRect.Call(traceAnalysisHwnd, 0, 0)
+}
+
+func traceAnalysisResultIsCurrent(r *traceAnalysisResult, owner uintptr, generation, latest int64, version tracePoststackVersion) bool {
+	return r != nil && owner != 0 && r.owner == owner && r.generation == generation && generation == latest &&
+		r.version == version && (r.snapshot == nil || r.snapshot.ReferenceSNR.FormulaVersion == segyanalysis.ReferenceSNRFormulaVersion)
 }
 
 func rebuildTraceAnalysisTextSelectors() {
@@ -816,7 +1079,9 @@ func rebuildTraceAnalysisReports() {
 		setTraceHeaderTableData(&traceAnalysisUI.traceTable, nil, nil, 1)
 		return
 	}
-	setText(traceAnalysisUI.number, strconv.FormatInt(file.target.Trace+1, 10))
+	if traceAnalysisCurrent.selection.Anchor.Owner == 0 {
+		setText(traceAnalysisUI.number, strconv.FormatInt(file.target.Trace+1, 10))
+	}
 	setText(traceAnalysisUI.headerSummary, traceAnalysisFileSummary(file))
 	setText(traceAnalysisUI.headerText, traceAnalysisDecodedTextHeader(file))
 	setText(traceAnalysisUI.traceSummary, traceAnalysisTraceSummary(file))
@@ -856,8 +1121,11 @@ func updateTraceAnalysisPageVisibility() {
 		}
 	}
 	setTraceHeaderTableVisible(&traceAnalysisUI.traceTable, trace)
+	refreshTraceScientificUI()
 	if traceAnalysisHwnd != 0 {
-		pInvalidateRect.Call(traceAnalysisHwnd, 0, 0)
+		// Page changes move shared controls to different rows. Redraw both the old
+		// exposed areas and the child controls, rather than reusing moved pixels.
+		pRedrawWindow.Call(traceAnalysisHwnd, 0, 0, RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN)
 	}
 }
 
@@ -866,18 +1134,20 @@ func layoutTraceAnalysis() {
 		return
 	}
 	w, h := clientSize(traceAnalysisHwnd)
-	pMoveWindow.Call(traceAnalysisUI.tabs, 8, 38, uintptr(maxInt(w-16, 80)), 28, 1)
+	bar := layoutTraceScientificControls(w, h)
+	pMoveWindow.Call(traceAnalysisUI.tabs, 8, uintptr(bar.tabs), uintptr(maxInt(w-16, 80)), uintptr(bar.tabHeight), 1)
 	contentWidth := maxInt(w-16, 80)
-	pMoveWindow.Call(traceAnalysisUI.headerSummary, 8, 71, uintptr(contentWidth), 76, 1)
-	pMoveWindow.Call(traceAnalysisUI.headerSubTabs, 8, 151, uintptr(contentWidth), 28, 1)
-	pMoveWindow.Call(traceAnalysisUI.textHeaderLabel, 12, 185, 44, 20, 1)
-	pMoveWindow.Call(traceAnalysisUI.textHeader, 58, 181, 172, 160, 1)
-	pMoveWindow.Call(traceAnalysisUI.encodingLabel, 242, 185, 34, 20, 1)
-	pMoveWindow.Call(traceAnalysisUI.encoding, 279, 181, 148, 120, 1)
-	pMoveWindow.Call(traceAnalysisUI.headerText, 8, 211, uintptr(contentWidth), uintptr(maxInt(h-219, 80)), 1)
-	layoutTraceHeaderTable(&traceAnalysisUI.binaryTable, 8, 181, contentWidth, maxInt(h-189, 100))
-	pMoveWindow.Call(traceAnalysisUI.traceSummary, 8, 71, uintptr(contentWidth), 106, 1)
-	layoutTraceHeaderTable(&traceAnalysisUI.traceTable, 8, 183, contentWidth, maxInt(h-191, 100))
+	top := bar.content
+	pMoveWindow.Call(traceAnalysisUI.headerSummary, 8, uintptr(top), uintptr(contentWidth), 76, 1)
+	pMoveWindow.Call(traceAnalysisUI.headerSubTabs, 8, uintptr(top+80), uintptr(contentWidth), 28, 1)
+	pMoveWindow.Call(traceAnalysisUI.textHeaderLabel, 12, uintptr(top+114), 44, 20, 1)
+	pMoveWindow.Call(traceAnalysisUI.textHeader, 58, uintptr(top+110), 172, 160, 1)
+	pMoveWindow.Call(traceAnalysisUI.encodingLabel, 242, uintptr(top+114), 34, 20, 1)
+	pMoveWindow.Call(traceAnalysisUI.encoding, 279, uintptr(top+110), 148, 120, 1)
+	pMoveWindow.Call(traceAnalysisUI.headerText, 8, uintptr(top+140), uintptr(contentWidth), uintptr(maxInt(h-top-148, 80)), 1)
+	layoutTraceHeaderTable(&traceAnalysisUI.binaryTable, 8, top+110, contentWidth, maxInt(h-top-118, 100))
+	pMoveWindow.Call(traceAnalysisUI.traceSummary, 8, uintptr(top), uintptr(contentWidth), 106, 1)
+	layoutTraceHeaderTable(&traceAnalysisUI.traceTable, 8, top+112, contentWidth, maxInt(h-top-120, 100))
 }
 
 func traceAnalysisStatsText(series traceAnalysisSeries) string {
@@ -896,6 +1166,9 @@ func traceAnalysisHeaderTableCopyText(summary, fieldsTitle, hexTitle string, vie
 }
 
 func traceAnalysisCopyText() string {
+	if traceAnalysisPage == 3 {
+		return traceScientificStatsText(traceAnalysisCurrent)
+	}
 	if traceAnalysisPage == 0 {
 		if traceAnalysisHeaderPage == 0 {
 			return getText(traceAnalysisUI.headerSummary) + "\r\n\r\n===== 文本卷头 =====\r\n" + getText(traceAnalysisUI.headerText)
@@ -930,6 +1203,10 @@ func traceAnalysisCopyText() string {
 }
 
 func copyTraceAnalysisPage() {
+	if traceAnalysisPage == 2 {
+		traceScientificCopyFigure()
+		return
+	}
 	text := traceAnalysisCopyText()
 	utf16, err := syscall.UTF16FromString(text)
 	if err != nil || len(utf16) == 0 {
@@ -960,6 +1237,14 @@ func copyTraceAnalysisPage() {
 }
 
 func changeTraceAnalysisTrace(delta int64, fromEdit bool) {
+	if a := traceAnalysisSelectionCurrent.Attribute; a != nil {
+		changeAttributeTrace(a, delta, fromEdit)
+		return
+	}
+	if traceAnalysisSelectionCurrent.Anchor.Owner != 0 {
+		changeScientificTrace(delta, fromEdit)
+		return
+	}
 	index := selectedTraceAnalysisIndex()
 	if index < 0 {
 		return
@@ -998,31 +1283,6 @@ func changeTraceAnalysisTrace(delta int64, fromEdit bool) {
 	startTraceAnalysisLoad()
 }
 
-func traceSeriesColor(index int, role string) uintptr {
-	switch role {
-	case "B":
-		return rgbRef(220, 55, 45)
-	case "A-B":
-		return rgbRef(20, 145, 75)
-	default:
-		if index == 1 {
-			return rgbRef(220, 55, 45)
-		}
-		return rgbRef(38, 92, 205)
-	}
-}
-
-func traceVisualScale(series traceAnalysisSeries) float64 {
-	if traceAnalysisFullScale {
-		return math.Max(series.stats.PeakAbs, 1e-30)
-	}
-	value := math.Max(math.Abs(series.stats.P01), math.Abs(series.stats.P99))
-	if value <= 0 || math.IsNaN(value) || math.IsInf(value, 0) {
-		value = series.stats.PeakAbs
-	}
-	return math.Max(value, 1e-30)
-}
-
 type traceWaveformRow struct {
 	seen                  bool
 	first, last, min, max float64
@@ -1033,6 +1293,10 @@ type traceWaveformSegment struct {
 	row0, row1     int
 	value0, value1 float64
 	envelope       bool
+}
+
+func (curve traceAnalysisSeries) timeUS(sample int) float64 {
+	return curve.timeOriginUS + float64(sample)*float64(curve.dtUS)
 }
 
 // buildTraceWaveformSegments combines two requirements that matter at very
@@ -1057,7 +1321,7 @@ func buildTraceWaveformSegments(curve traceAnalysisSeries, timeMinUS, timeMaxUS 
 			continue
 		}
 		previousFinite = true
-		timeUS := float64((curve.sampleStart + sampleIndex) * curve.dtUS)
+		timeUS := curve.timeUS(curve.sampleStart + sampleIndex)
 		if timeUS < timeMinUS || timeUS > timeMaxUS {
 			continue
 		}
@@ -1090,190 +1354,50 @@ func buildTraceWaveformSegments(curve traceAnalysisSeries, timeMinUS, timeMaxUS 
 	return segments
 }
 
-func drawTraceAnalysisWaveform(hdc uintptr, rect RECT, series []traceAnalysisSeries) {
-	w, h := rectWH(rect)
-	if w < 40 || h < 40 {
-		return
-	}
-	drawLine(hdc, int(rect.Left), int(rect.Top), int(rect.Left), int(rect.Bottom))
-	drawLine(hdc, int(rect.Left), int(rect.Bottom), int(rect.Right), int(rect.Bottom))
-	center := int(rect.Left) + w/2
-	drawLine(hdc, center, int(rect.Top), center, int(rect.Bottom))
-	drawAxisText(hdc, "波形（时间向下 / 振幅横向）", int(rect.Left), int(rect.Top)-23, int(rect.Right), int(rect.Top)-3, DT_CENTER)
-	timeMinUS, timeMaxUS := math.Inf(1), math.Inf(-1)
-	for _, curve := range series {
-		if len(curve.samples) == 0 || curve.dtUS <= 0 {
-			continue
-		}
-		timeMinUS = math.Min(timeMinUS, float64(curve.sampleStart*curve.dtUS))
-		timeMaxUS = math.Max(timeMaxUS, float64((curve.sampleStart+len(curve.samples)-1)*curve.dtUS))
-	}
-	if math.IsInf(timeMinUS, 1) || timeMaxUS <= timeMinUS {
-		timeMinUS, timeMaxUS = 0, 1
-	}
-	for seriesIndex, curve := range series {
-		if len(curve.samples) == 0 {
-			continue
-		}
-		pen, _, _ := pCreatePen.Call(PS_SOLID, 1, traceSeriesColor(seriesIndex, curve.role))
-		oldPen, _, _ := pSelectObject.Call(hdc, pen)
-		scale := traceVisualScale(curve)
-		halfWidth := float64(maxInt(w/2-8, 1))
-		for _, segment := range buildTraceWaveformSegments(curve, timeMinUS, timeMaxUS, h) {
-			x0 := center + int(math.Round(clampFloat(segment.value0/scale, -1, 1)*halfWidth))
-			x1 := center + int(math.Round(clampFloat(segment.value1/scale, -1, 1)*halfWidth))
-			y0, y1 := int(rect.Top)+segment.row0, int(rect.Top)+segment.row1
-			if segment.envelope && x0 == x1 {
-				// GDI LineTo excludes the final endpoint, so a zero-length row
-				// would otherwise disappear entirely.
-				drawLine(hdc, x0-1, y0, x0+2, y0)
-			} else {
-				drawLine(hdc, x0, y0, x1, y1)
-			}
-		}
-		pSelectObject.Call(hdc, oldPen)
-		pDeleteObject.Call(pen)
-	}
-	markerTimes := make([]float64, 0, len(series))
-	for _, curve := range series {
-		marker := curve.markerSample - curve.sampleStart
-		if marker < 0 || marker >= len(curve.samples) || curve.dtUS <= 0 {
-			continue
-		}
-		markerUS := float64(curve.markerSample * curve.dtUS)
-		duplicate := false
-		for _, existing := range markerTimes {
-			if math.Abs(existing-markerUS) < 0.5 {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate {
-			markerTimes = append(markerTimes, markerUS)
-		}
-	}
-	if len(markerTimes) > 0 {
-		markerColor := rgbRef(224, 145, 35)
-		pen, _, _ := pCreatePen.Call(PS_DOT, 1, markerColor)
-		oldPen, _, _ := pSelectObject.Call(hdc, pen)
-		oldColor, _, _ := pSetTextColor.Call(hdc, markerColor)
-		for _, markerUS := range markerTimes {
-			y := int(rect.Top) + clampInt(int(math.Round((markerUS-timeMinUS)/(timeMaxUS-timeMinUS)*float64(h-1))), 0, h-1)
-			drawLine(hdc, int(rect.Left), y, int(rect.Right), y)
-			drawAxisText(hdc, "光标", int(rect.Right)-42, y-17, int(rect.Right)-2, y-1, DT_RIGHT)
-		}
-		pSetTextColor.Call(hdc, oldColor)
-		pSelectObject.Call(hdc, oldPen)
-		pDeleteObject.Call(pen)
-	}
-	drawAxisText(hdc, formatAdaptiveTimeMS(timeMinUS/1000), int(rect.Left)+3, int(rect.Top), int(rect.Left)+90, int(rect.Top)+18, DT_LEFT)
-	drawAxisText(hdc, formatAdaptiveTimeMS(timeMaxUS/1000), int(rect.Left)+3, int(rect.Bottom)-20, int(rect.Left)+90, int(rect.Bottom), DT_LEFT)
-}
-
-func drawTraceAnalysisSpectrum(hdc uintptr, rect RECT, series []traceAnalysisSeries) {
-	w, h := rectWH(rect)
-	if w < 40 || h < 40 {
-		return
-	}
-	drawLine(hdc, int(rect.Left), int(rect.Top), int(rect.Left), int(rect.Bottom))
-	drawLine(hdc, int(rect.Left), int(rect.Bottom), int(rect.Right), int(rect.Bottom))
-	drawAxisText(hdc, "归一化频谱（dB）", int(rect.Left), int(rect.Top)-23, int(rect.Right), int(rect.Top)-3, DT_CENTER)
-	sharedNyquist := 0.0
-	for _, curve := range series {
-		sharedNyquist = math.Max(sharedNyquist, curve.spectrum.NyquistHz)
-	}
-	for db := -80; db <= 0; db += 20 {
-		y := int(rect.Bottom) - int(math.Round(float64(db+80)/80*float64(h)))
-		drawLine(hdc, int(rect.Left)-3, y, int(rect.Left)+3, y)
-		drawAxisText(hdc, fmt.Sprintf("%d", db), int(rect.Left)-38, y-9, int(rect.Left)-5, y+9, DT_RIGHT)
-	}
-	for seriesIndex, curve := range series {
-		spectrum := curve.spectrum
-		if len(spectrum.FrequencyHz) < 2 || len(spectrum.NormalizedDB) != len(spectrum.FrequencyHz) || spectrum.NyquistHz <= 0 || sharedNyquist <= 0 {
-			continue
-		}
-		pen, _, _ := pCreatePen.Call(PS_SOLID, 1, traceSeriesColor(seriesIndex, curve.role))
-		oldPen, _, _ := pSelectObject.Call(hdc, pen)
-		for index := 1; index < len(spectrum.FrequencyHz); index++ {
-			x0 := int(rect.Left) + int(math.Round(spectrum.FrequencyHz[index-1]/sharedNyquist*float64(w)))
-			x1 := int(rect.Left) + int(math.Round(spectrum.FrequencyHz[index]/sharedNyquist*float64(w)))
-			y0 := int(rect.Bottom) - int(math.Round((clampFloat(spectrum.NormalizedDB[index-1], -80, 0)+80)/80*float64(h)))
-			y1 := int(rect.Bottom) - int(math.Round((clampFloat(spectrum.NormalizedDB[index], -80, 0)+80)/80*float64(h)))
-			drawLine(hdc, x0, y0, x1, y1)
-		}
-		pSelectObject.Call(hdc, oldPen)
-		pDeleteObject.Call(pen)
-	}
-	if sharedNyquist > 0 {
-		drawAxisText(hdc, "0 Hz", int(rect.Left), int(rect.Bottom)+3, int(rect.Left)+60, int(rect.Bottom)+21, DT_LEFT)
-		drawAxisText(hdc, fmt.Sprintf("%.3g Hz", sharedNyquist), int(rect.Right)-90, int(rect.Bottom)+3, int(rect.Right), int(rect.Bottom)+21, DT_RIGHT)
-	}
-}
-
 func paintTraceAnalysis() {
+	h := traceAnalysisHwnd
 	var ps PAINTSTRUCT
-	hdc, _, _ := pBeginPaint.Call(traceAnalysisHwnd, uintptr(unsafe.Pointer(&ps)))
-	defer pEndPaint.Call(traceAnalysisHwnd, uintptr(unsafe.Pointer(&ps)))
-	client := clientRect(traceAnalysisHwnd)
+	hdc, _, _ := pBeginPaint.Call(h, uintptr(unsafe.Pointer(&ps)))
+	defer pEndPaint.Call(h, uintptr(unsafe.Pointer(&ps)))
+	client := clientRect(h)
+	dirty, ok := traceScientificIntersect(ps.RcPaint, client)
+	if hdc == 0 || !ok {
+		return
+	}
 	white, _, _ := pGetStockObject.Call(WHITE_BRUSH)
-	pFillRect.Call(hdc, uintptr(unsafe.Pointer(&client)), white)
-	if hFont != 0 {
-		old, _, _ := pSelectObject.Call(hdc, hFont)
-		defer pSelectObject.Call(hdc, old)
-	}
-	pSetBkMode.Call(hdc, TRANSPARENT)
+	top := min(client.Bottom, max(client.Top, int32(traceScientificContentTop)))
 	if traceAnalysisPage != 2 {
+		displayBeginPaint(h)
+		traceScientificDropGraph()
+		pFillRect.Call(hdc, uintptr(unsafe.Pointer(&dirty)), white)
 		return
 	}
-	w, h := rectWH(client)
 	if traceAnalysisCurrent == nil {
-		drawAxisText(hdc, "正在读取所选单道...", 16, 86, w-16, 116, DT_CENTER)
+		displayBeginPaint(h)
+		traceScientificDropGraph()
+		pFillRect.Call(hdc, uintptr(unsafe.Pointer(&dirty)), white)
+		if hFont != 0 {
+			old, _, _ := pSelectObject.Call(hdc, hFont)
+			defer pSelectObject.Call(hdc, old)
+		}
+		pSetBkMode.Call(hdc, TRANSPARENT)
+		drawAxisText(hdc, "正在读取所选单道…", 16, int(top)+18, int(client.Right)-16, int(top)+50, DT_CENTER)
 		return
 	}
-	drawAxisText(hdc, traceAnalysisCurrent.selection.Context, 14, 73, w-14, 93, DT_LEFT)
-	y := 96
-	for index, series := range traceAnalysisCurrent.series {
-		pSetTextColor.Call(hdc, traceSeriesColor(index, series.role))
-		drawAxisText(hdc, traceAnalysisStatsText(series), 14, y, w-14, y+18, DT_LEFT)
-		y += 18
-		if series.spectrumErr != "" {
-			drawAxisText(hdc, series.role+" 频谱不可用："+series.spectrumErr, 30, y, w-14, y+18, DT_LEFT)
-			y += 18
-		} else {
-			drawAxisText(hdc, fmt.Sprintf("%s  主频 %.3f Hz  Nyquist %.3f Hz  NFFT %d", series.role, series.spectrum.PeakHz, series.spectrum.NyquistHz, series.spectrum.NFFT), 30, y, w-14, y+18, DT_LEFT)
-			y += 18
-		}
+	// The HWND clip excludes native controls. Do not blank the graph before
+	// presenting it: its cached pixels and transient selection are composed
+	// in memory and copied once, only for the current invalid region.
+	if chrome, ok := traceScientificIntersect(dirty, RECT{client.Left, client.Top, client.Right, top}); ok {
+		pFillRect.Call(hdc, uintptr(unsafe.Pointer(&chrome)), white)
 	}
-	for _, file := range traceAnalysisCurrent.files {
-		if file.waveError != "" {
-			pSetTextColor.Call(hdc, rgbRef(180, 70, 20))
-			drawAxisText(hdc, file.target.Role+" 波形不可用："+file.waveError, 14, y, w-14, y+18, DT_LEFT)
-			y += 18
-		}
-	}
-	if traceAnalysisCurrent.diffNote != "" {
-		pSetTextColor.Call(hdc, rgbRef(180, 70, 20))
-		drawAxisText(hdc, traceAnalysisCurrent.diffNote, 14, y, w-14, y+18, DT_LEFT)
-		y += 20
-	}
-	pSetTextColor.Call(hdc, rgbRef(20, 20, 20))
-	plotTop := maxInt(y+26, 205)
-	plotBottom := h - 45
-	if plotBottom <= plotTop+60 {
-		return
-	}
-	gap := 70
-	leftWidth := (w - 50 - gap) / 2
-	waveRect := RECT{Left: 48, Top: int32(plotTop), Right: int32(48 + leftWidth), Bottom: int32(plotBottom)}
-	spectrumRect := RECT{Left: int32(48 + leftWidth + gap), Top: int32(plotTop), Right: int32(w - 24), Bottom: int32(plotBottom)}
-	drawTraceAnalysisWaveform(hdc, waveRect, traceAnalysisCurrent.series)
-	drawTraceAnalysisSpectrum(hdc, spectrumRect, traceAnalysisCurrent.series)
+	traceScientificPresentGraph(h, hdc, RECT{client.Left, top, client.Right, client.Bottom}, dirty)
 }
 
 func traceAnalysisWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case WM_CREATE:
 		traceAnalysisHwnd = h
+		traceGraphCounters = struct{ paint, builds, viewChanges uint64 }{}
 		createTraceAnalysisUI()
 		return 0
 	case WM_COMMAND:
@@ -1283,8 +1407,8 @@ func traceAnalysisWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr
 		case IDTRACE_SOURCE:
 			if notify == 1 || notify == 9 {
 				index := selectedTraceAnalysisIndex()
-				if index >= 0 {
-					setText(traceAnalysisUI.number, strconv.FormatInt(traceAnalysisSelectionCurrent.Targets[index].Trace+1, 10))
+				if index >= 0 && traceAnalysisSelectionCurrent.Anchor.Owner == 0 {
+					setText(traceAnalysisUI.number, strconv.FormatInt(traceAnalysisCommittedTargets()[index].Trace+1, 10))
 				}
 				rebuildTraceAnalysisTextSelectors()
 				rebuildTraceAnalysisReports()
@@ -1298,15 +1422,11 @@ func traceAnalysisWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr
 			changeTraceAnalysisTrace(0, true)
 		case IDTRACE_WINDOW:
 			if notify == 1 || notify == 9 {
-				selected, _, _ := pSendMessageW.Call(traceAnalysisUI.window, CB_GETCURSEL, 0, 0)
-				traceAnalysisUseFull = int(selected) == 1
-				startTraceAnalysisLoad()
+				traceAnalysisChooseScope(displaySelection(traceAnalysisUI.window))
 			}
 		case IDTRACE_SCALE:
 			if notify == 1 || notify == 9 {
-				selected, _, _ := pSendMessageW.Call(traceAnalysisUI.scale, CB_GETCURSEL, 0, 0)
-				traceAnalysisFullScale = int(selected) == 1
-				pInvalidateRect.Call(h, 0, 0)
+				traceScientificChooseScale()
 			}
 		case IDTRACE_TEXT_HEADER, IDTRACE_ENCODING:
 			if notify == 1 || notify == 9 {
@@ -1329,14 +1449,20 @@ func traceAnalysisWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr
 			copyTraceAnalysisPage()
 		case IDTRACE_CLOSE:
 			pDestroyWindow.Call(h)
+		default:
+			traceScientificCommand(id, int(notify))
 		}
 		return 0
 	case WM_NOTIFY:
 		if lParam != 0 {
 			header := (*NMHDR)(unsafe.Pointer(lParam))
 			if header.IdFrom == IDTRACE_TABS && header.Code == TCN_SELCHANGE {
+				traceScientificCancelGesture(h, true)
 				selected, _, _ := pSendMessageW.Call(traceAnalysisUI.tabs, TCM_GETCURSEL, 0, 0)
-				traceAnalysisPage = clampInt(int(selected), 0, 2)
+				traceAnalysisPage = clampInt(int(selected), 0, 3)
+				if traceAnalysisPage != 2 {
+					traceScientificDropGraph()
+				}
 				updateTraceAnalysisPageVisibility()
 				return 0
 			}
@@ -1352,18 +1478,56 @@ func traceAnalysisWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr
 		handleTraceAnalysisReady(int64(wParam))
 		return 0
 	case WM_SIZE:
+		traceScientificCancelGesture(h, true)
+		if wParam == 1 { // SIZE_MINIMIZED
+			traceScientificDropGraph()
+		}
 		layoutTraceAnalysis()
 		pInvalidateRect.Call(h, 0, 0)
 		return 0
+	case 0x0006: // WM_ACTIVATE
+		if wParam&0xffff == 0 { // WA_INACTIVE
+			traceScientificCancelGesture(h, true)
+		}
+	case WM_MOUSEWHEEL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MOUSEMOVE, WM_CAPTURECHANGED, WM_CANCELMODE, WM_KILLFOCUS:
+		if traceScientificMouse(h, msg, wParam, lParam) {
+			return 0
+		}
+	case 0x02E0: // WM_DPICHANGED
+		traceScientificCancelGesture(h, true)
+		if lParam != 0 {
+			r := (*RECT)(unsafe.Pointer(lParam))
+			pSetWindowPos.Call(h, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), SWP_NOZORDER|SWP_NOACTIVATE)
+		}
+		layoutTraceAnalysis()
+		return 0
+	case WM_LBUTTONDBLCLK:
+		x, y := int(int16(lParam)), int(int16(lParam>>16))
+		if traceAnalysisPage == 2 && traceScientificActiveScene.openAxesAt(h, x, y, 0, traceScientificContentTop) {
+			return 0
+		}
+		if displaySurfaceClick(h, x, y, false) {
+			return 0
+		}
+	case 0x007B: // WM_CONTEXTMENU
+		if displayContextMenu(h, lParam) {
+			return 0
+		}
 	case WM_GETMINMAXINFO:
 		if lParam != 0 {
 			mmi := (*MINMAXINFO)(unsafe.Pointer(lParam))
-			mmi.PtMinTrackSize.X = 1000
-			mmi.PtMinTrackSize.Y = 560
+			work := displayEditorWorkArea(h, nil)
+			mmi.PtMinTrackSize.X = min(int32(displayPixelDIP(570, displayDPI(h))), work.Right-work.Left)
+			// Reserve room for the two graph regions even when the compact setting
+			// tray wraps. Never grow/move the outer window when the tray opens.
+			mmi.PtMinTrackSize.Y = min(int32(displayPixelDIP(470, displayDPI(h))), work.Bottom-work.Top)
 		}
 		return 0
 	case WM_KEYDOWN:
 		if wParam == VK_ESCAPE {
+			if traceScientificCancelGesture(h, true) {
+				return 0
+			}
 			pDestroyWindow.Call(h)
 			return 0
 		}
@@ -1376,6 +1540,18 @@ func traceAnalysisWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr
 		pDestroyWindow.Call(h)
 		return 0
 	case WM_DESTROY:
+		traceScientificCancelGesture(h, true)
+		displayCloseOwner(h)
+		if traceAnalysisCancel != nil {
+			traceAnalysisCancel()
+			traceAnalysisCancel = nil
+		}
+		if traceAnalysisUI.scientific.tools != nil {
+			traceAnalysisUI.scientific.tools.close()
+		}
+		traceAnalysisPending = false
+		traceAnalysisManualGeneration = 0
+		traceScientificDropGraph()
 		atomic.AddInt64(&traceAnalysisGeneration, 1)
 		traceAnalysisHwnd = 0
 		traceAnalysisUI = traceAnalysisControls{}

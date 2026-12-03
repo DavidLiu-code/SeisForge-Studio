@@ -31,7 +31,7 @@ SeisForge Studio 是面向 Windows x64 的原生 SEG-Y 浏览、质量检查与�
 4. 规则三维数据首次打开时会建立几何索引，界面显示识别、索引和首个切片的进度。
 5. 在二维、弯线二维或三维的 2D Full View 中启用“道”，单击剖面查看单道波形、频谱和头信息。
 
-当前正式版下载：[SeisForge Studio v1.10.4 Releases](https://github.com/DavidLiu-code/SeisForge-Studio/releases/tag/v1.10.4)
+当前正式版下载：[SeisForge Studio v1.10.5（Windows x64）](https://github.com/DavidLiu-code/SeisForge-Studio/releases/tag/v1.10.5)
 
 详细操作见[中文用户指南](docs/USER_GUIDE.zh-CN.md)和[快捷键表](docs/SHORTCUTS.md)。
 
@@ -65,7 +65,7 @@ SeisForge Studio 是面向 Windows x64 的原生 SEG-Y 浏览、质量检查与�
 
 ```powershell
 go test ./... -count=1
-.\build_windows_release.cmd -Output SeisForgeStudio_v1.10.4_compare_x64.exe
+.\build_windows_release.cmd -Output SeisForgeStudio_v1.10.5_x64.exe
 ```
 
 发布脚本使用 `-H=windowsgui` 构建，并校验 PE Subsystem 为 Windows GUI，双击启动不会附带控制台窗口。

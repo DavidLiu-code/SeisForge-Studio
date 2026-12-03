@@ -2,7 +2,7 @@ name: Windows CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/v*-public"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -33,6 +33,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: SeisForgeStudio-windows-x64
-          path: SeisForgeStudio_v1.10.4_compare_x64.exe
+          path: SeisForgeStudio_v1.10.5_x64.exe
           if-no-files-found: error
           retention-days: 14

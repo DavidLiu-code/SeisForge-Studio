@@ -25,6 +25,22 @@ type SectionExportOptions struct {
 	Context context.Context
 }
 
+// FloatSectionExportOptions describes an export whose samples have already
+// been processed in memory. Samples must contain one float32 slice per trace;
+// every slice must have the same length. The source trace headers and volume
+// headers are retained, while the output is always IEEE float32 (format 5).
+// The operation is atomic and cancellable, and refuses an existing target by
+// default so generated processing results cannot silently replace a previous
+// run.
+type FloatSectionExportOptions struct {
+	TraceIndices []int64
+	Samples      [][]float32
+	SampleStart  int
+	Progress     func(done, total int)
+	Context      context.Context
+	Overwrite    bool
+}
+
 // These indirections keep the replacement failure path deterministic in
 // package tests. Production always uses the os implementations.
 var (
@@ -126,7 +142,7 @@ func (s *File) updateExportTraceHeader(h []byte, ns, sampleStart int) {
 	// existing delay and add the cropped sample offset, so exported windows keep
 	// their physical time origin in ordinary SEG-Y viewers.
 	delay := signed16(h[108:110], s.Info.Endian)
-	delay += int(math.Round(float64(sampleStart*s.Info.SampleIntervalUS) / 1000.0))
+	delay += int(math.Round(float64(sampleStart) * float64(s.Info.SampleIntervalUS) / 1000.0))
 	putI16(h[108:110], clampI16(delay), s.Info.Endian)
 }
 
@@ -228,7 +244,15 @@ func (s *File) writeExportSection(out *os.File, hdr []byte, traceIndices []int64
 	return err
 }
 
-func validateExportSection(path string, source *File, traceIndices []int64, ns, sampleStart int) (err error) {
+func validateExportSection(path string, source *File, traceIndices []int64, ns, sampleStart int) error {
+	return validateExportSectionFormat(path, source, traceIndices, ns, sampleStart, source.Info.FormatCode, source.Info.BytesPerSample)
+}
+
+// validateExportSectionFormat validates a published section against the source
+// geometry while allowing the sample encoding to change. ExportFloatSection
+// uses this form because processed samples are always emitted as IEEE float32
+// even when the source file uses IBM, integer, or another SEG-Y format.
+func validateExportSectionFormat(path string, source *File, traceIndices []int64, ns, sampleStart, formatCode, bytesPerSample int) (err error) {
 	check, err := Open(path)
 	if err != nil {
 		return fmt.Errorf("reopen exported SEG-Y: %w", err)
@@ -237,13 +261,13 @@ func validateExportSection(path string, source *File, traceIndices []int64, ns, 
 
 	sourceInfo := source.Info
 	traceCount := int64(len(traceIndices))
-	expectedSize := sourceInfo.DataStart + traceCount*int64(240+ns*sourceInfo.BytesPerSample)
+	expectedSize := sourceInfo.DataStart + traceCount*int64(240+ns*bytesPerSample)
 	if check.Info.FileSize != expectedSize {
 		return fmt.Errorf("exported SEG-Y length mismatch: got %d, want %d", check.Info.FileSize, expectedSize)
 	}
 	if check.Info.TraceCount != traceCount || check.Info.SamplesPerTrace != ns ||
-		check.Info.SampleIntervalUS != sourceInfo.SampleIntervalUS || check.Info.FormatCode != sourceInfo.FormatCode ||
-		check.Info.BytesPerSample != sourceInfo.BytesPerSample || check.Info.Endian != sourceInfo.Endian ||
+		check.Info.SampleIntervalUS != sourceInfo.SampleIntervalUS || check.Info.FormatCode != formatCode ||
+		check.Info.BytesPerSample != bytesPerSample || check.Info.Endian != sourceInfo.Endian ||
 		check.Info.DataStart != sourceInfo.DataStart || check.Info.ExtendedTextHeaders != sourceInfo.ExtendedTextHeaders {
 		return fmt.Errorf("exported SEG-Y header validation failed: got %+v", check.Info)
 	}
@@ -253,7 +277,7 @@ func validateExportSection(path string, source *File, traceIndices []int64, ns, 
 	}
 	if u16(bh[16:18], sourceInfo.Endian) != sourceInfo.SampleIntervalUS ||
 		u16(bh[20:22], sourceInfo.Endian) != ns ||
-		u16(bh[24:26], sourceInfo.Endian) != sourceInfo.FormatCode ||
+		u16(bh[24:26], sourceInfo.Endian) != formatCode ||
 		u16(bh[302:304], sourceInfo.Endian) != 1 {
 		return errors.New("exported SEG-Y binary header fields are inconsistent")
 	}
@@ -418,10 +442,164 @@ func (s *File) ExportSection(path string, o SectionExportOptions) (err error) {
 	return nil
 }
 
+// ExportFloatSection writes processed float32 traces using the source file's
+// headers and trace order. It is intended for external processing adapters
+// (for example a Cadzow helper) that return residual or filtered samples. The
+// source file is never modified and the destination is published only after
+// a flush, sync, close and structural validation pass.
+func (s *File) ExportFloatSection(path string, o FloatSectionExportOptions) (err error) {
+	if s == nil || s.f == nil {
+		return errors.New("nil SEG-Y file")
+	}
+	if len(o.TraceIndices) == 0 || len(o.TraceIndices) != len(o.Samples) {
+		return errors.New("processed trace lists are empty or mismatched")
+	}
+	ns := len(o.Samples[0])
+	if ns <= 0 {
+		return errors.New("processed traces contain no samples")
+	}
+	for i, values := range o.Samples {
+		if len(values) != ns {
+			return fmt.Errorf("processed trace %d has %d samples, want %d", i, len(values), ns)
+		}
+		for j, value := range values {
+			if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
+				return fmt.Errorf("processed trace %d sample %d is not finite", i, j)
+			}
+		}
+	}
+	if ns > 65535 {
+		return errors.New("processed sample count exceeds SEG-Y header limit")
+	}
+	if o.SampleStart < 0 || o.SampleStart > s.Info.SamplesPerTrace || ns > s.Info.SamplesPerTrace-o.SampleStart {
+		return fmt.Errorf("processed sample window out of range: start=%d count=%d source=%d", o.SampleStart, ns, s.Info.SamplesPerTrace)
+	}
+	target, err := cleanExportPath(path)
+	if err != nil {
+		return err
+	}
+	same, err := sameExportPath(s.Info.Path, target)
+	if err != nil {
+		return err
+	}
+	if same {
+		return errors.New("SEG-Y export destination must not be the source file")
+	}
+	if !o.Overwrite {
+		if _, statErr := os.Stat(target); statErr == nil {
+			return errors.New("SEG-Y export destination already exists")
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+	}
+	if err = exportContextError(o.Context); err != nil {
+		return err
+	}
+	hdr, err := s.exportHeader(ns, 5)
+	if err != nil {
+		return err
+	}
+	out, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".processed-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := out.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			removeErr := exportRemoveFile(tempPath)
+			if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, fmt.Errorf("remove incomplete SEG-Y export %q: %w", tempPath, removeErr))
+			}
+		}
+	}()
+	closed := false
+	defer func() {
+		if !closed {
+			err = errors.Join(err, out.Close())
+		}
+	}()
+	w := bufio.NewWriterSize(out, 4<<20)
+	if _, err = w.Write(hdr); err != nil {
+		return err
+	}
+	if ns > int(^uint(0)>>1)/4 {
+		return errors.New("processed sample buffer is too large")
+	}
+	raw := make([]byte, ns*4)
+	for i, trace := range o.TraceIndices {
+		if err = exportContextError(o.Context); err != nil {
+			return err
+		}
+		th, readErr := s.rawTraceHeader(trace)
+		if readErr != nil {
+			return readErr
+		}
+		s.updateExportTraceHeader(th, ns, o.SampleStart)
+		for j, value := range o.Samples[i] {
+			putF32(raw[j*4:(j+1)*4], value, s.Info.Endian)
+		}
+		if _, err = w.Write(th); err != nil {
+			return err
+		}
+		if _, err = w.Write(raw); err != nil {
+			return err
+		}
+		if o.Progress != nil {
+			o.Progress(i+1, len(o.TraceIndices))
+		}
+	}
+	if err = exportContextError(o.Context); err != nil {
+		return err
+	}
+	if err = w.Flush(); err != nil {
+		return err
+	}
+	if err = out.Sync(); err != nil {
+		return err
+	}
+	if err = out.Close(); err != nil {
+		return err
+	}
+	closed = true
+	if err = validateExportSectionFormat(tempPath, s, o.TraceIndices, ns, o.SampleStart, 5, 4); err != nil {
+		return err
+	}
+	if err = exportContextError(o.Context); err != nil {
+		return err
+	}
+	if o.Overwrite {
+		err = commitExportSection(tempPath, target)
+	} else {
+		err = exportRenameFile(tempPath, target)
+	}
+	if err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 // ExportDifferenceSection writes A-B as IEEE float32 while retaining A's
 // textual and trace headers/geometric metadata. Traces must be coordinate-
-// matched and ordered identically.
+// matched and ordered identically. This compatibility entry point preserves
+// the historical overwrite behavior; new callers should use
+// ExportDifferenceSectionContext, which publishes atomically and refuses an
+// existing destination.
 func ExportDifferenceSection(path string, a, b *File, tracesA, tracesB []int64, sampleStart, sampleEnd int, progress func(done, total int)) error {
+	return exportDifferenceSection(context.Background(), path, a, b, tracesA, tracesB, sampleStart, sampleEnd, progress, true)
+}
+
+// ExportDifferenceSectionContext writes a cancellable, atomic A-B difference
+// export. It reads only the selected traces and sample window, emits IEEE
+// float32 samples, validates the temporary file after reopening it, and then
+// publishes it with a rename. Existing destinations are rejected so callers
+// cannot silently replace a previous processing result.
+func ExportDifferenceSectionContext(ctx context.Context, path string, a, b *File, tracesA, tracesB []int64, sampleStart, sampleEnd int, progress func(done, total int)) error {
+	return exportDifferenceSection(ctx, path, a, b, tracesA, tracesB, sampleStart, sampleEnd, progress, false)
+}
+
+func exportDifferenceSection(ctx context.Context, path string, a, b *File, tracesA, tracesB []int64, sampleStart, sampleEnd int, progress func(done, total int), overwrite bool) (err error) {
 	if a == nil || b == nil {
 		return errors.New("nil SEG-Y input")
 	}
@@ -442,20 +620,56 @@ func ExportDifferenceSection(path string, a, b *File, tracesA, tracesB []int64, 
 	if sm0 > sm1 {
 		return errors.New("invalid A-B sample range")
 	}
+	target, err := cleanExportPath(path)
+	if err != nil {
+		return err
+	}
+	same, err := sameExportPath(a.Info.Path, target)
+	if err != nil {
+		return err
+	}
+	if !same {
+		same, err = sameExportPath(b.Info.Path, target)
+		if err != nil {
+			return err
+		}
+	}
+	if same {
+		return errors.New("SEG-Y export destination must not be the source file")
+	}
+	if !overwrite {
+		if _, statErr := os.Stat(target); statErr == nil {
+			return errors.New("SEG-Y export destination already exists")
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+	}
+	if err = exportContextError(ctx); err != nil {
+		return err
+	}
 	ns := sm1 - sm0 + 1
 	hdr, err := a.exportHeader(ns, 5) // IEEE float32
 	if err != nil {
 		return err
 	}
-	out, err := os.Create(path)
+	out, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".difference-*.tmp")
 	if err != nil {
 		return err
 	}
-	ok := false
+	tempPath := out.Name()
+	cleanup := true
 	defer func() {
-		_ = out.Close()
-		if !ok {
-			_ = os.Remove(path)
+		if cleanup {
+			removeErr := exportRemoveFile(tempPath)
+			if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, fmt.Errorf("remove incomplete SEG-Y difference export %q: %w", tempPath, removeErr))
+			}
+		}
+	}()
+	closed := false
+	defer func() {
+		if !closed {
+			err = errors.Join(err, out.Close())
 		}
 	}()
 	w := bufio.NewWriterSize(out, 4<<20)
@@ -464,6 +678,9 @@ func ExportDifferenceSection(path string, a, b *File, tracesA, tracesB []int64, 
 	}
 	raw := make([]byte, ns*4)
 	for i := range tracesA {
+		if err = exportContextError(ctx); err != nil {
+			return err
+		}
 		th, e := a.rawTraceHeader(tracesA[i])
 		if e != nil {
 			return e
@@ -478,7 +695,11 @@ func ExportDifferenceSection(path string, a, b *File, tracesA, tracesB []int64, 
 			return e
 		}
 		for j := 0; j < ns; j++ {
-			putF32(raw[j*4:(j+1)*4], float32(va[j]-vb[j]), a.Info.Endian)
+			value := va[j] - vb[j]
+			if math.IsNaN(value) || math.IsInf(value, 0) {
+				return fmt.Errorf("difference trace %d sample %d is not finite", i, j)
+			}
+			putF32(raw[j*4:(j+1)*4], float32(value), a.Info.Endian)
 		}
 		if _, e = w.Write(th); e != nil {
 			return e
@@ -490,12 +711,33 @@ func ExportDifferenceSection(path string, a, b *File, tracesA, tracesB []int64, 
 			progress(i+1, len(tracesA))
 		}
 	}
+	if err = exportContextError(ctx); err != nil {
+		return err
+	}
 	if err = w.Flush(); err != nil {
 		return err
 	}
 	if err = out.Sync(); err != nil {
 		return err
 	}
-	ok = true
+	if err = out.Close(); err != nil {
+		return err
+	}
+	closed = true
+	if err = validateExportSectionFormat(tempPath, a, tracesA, ns, sm0, 5, 4); err != nil {
+		return err
+	}
+	if err = exportContextError(ctx); err != nil {
+		return err
+	}
+	if overwrite {
+		err = commitExportSection(tempPath, target)
+	} else {
+		err = exportRenameFile(tempPath, target)
+	}
+	if err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }

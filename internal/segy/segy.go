@@ -63,8 +63,17 @@ type Info struct {
 	TraceCount          int64
 }
 
+// fileReader is the narrow, read-only backing contract used by the renderer.
+// Ordinary files retain their native mapping path; explicit derived sections
+// can provide exact float64 samples without writing a lossy SEG-Y intermediary.
+type fileReader interface {
+	ReadAt([]byte, int64) (int, error)
+	Stat() (os.FileInfo, error)
+	Close() error
+}
+
 type File struct {
-	f    *os.File
+	f    fileReader
 	Info Info
 
 	// Immutable opening snapshot used only by metadata-cache identity checks.
@@ -79,6 +88,10 @@ type File struct {
 	mappingClose    func() error
 	mappingTried    bool
 	mappingDisabled bool // package tests can force the exact ReadAt fallback.
+
+	numericalMetadataOnce sync.Once
+	numericalMetadata     NumericalExportMetadata
+	numericalLegacy       bool
 }
 
 func Open(path string) (*File, error) {
@@ -107,11 +120,15 @@ func Open(path string) (*File, error) {
 	}
 	ext := signed16(hdr[304:306], endian)
 	dataStart := int64(3600)
-	if ext > 0 && ext < 10000 {
+	if ext > 0 {
 		dataStart += int64(ext) * 3200
 	}
 	traceBytes := int64(240 + ns*bps)
-	if traceBytes <= 240 || dataStart > st.Size() {
+	if dataStart > st.Size() {
+		f.Close()
+		return nil, fmt.Errorf("declared extended textual headers (%d) exceed file size", ext)
+	}
+	if traceBytes <= 240 {
 		f.Close()
 		return nil, errors.New("invalid trace geometry")
 	}
@@ -198,7 +215,20 @@ func u64(b []byte, e Endian) uint64 {
 	return binary.LittleEndian.Uint64(b)
 }
 
+// A recognized record size can support header inspection without supporting
+// amplitude decoding. Reject at the data boundary, before an unsupported
+// sample becomes NaN and is mapped to an apparently valid blank/zero image.
+func (s *File) checkAmplitudeFormat() error {
+	if !sampleFormatDecodable(s.Info.FormatCode) {
+		return fmt.Errorf("unsupported SEG-Y sample format %d (%s); textual, binary and trace headers remain available", s.Info.FormatCode, SampleFormatName(s.Info.FormatCode))
+	}
+	return nil
+}
+
 func (s *File) readTraceWindow(trace int64, sampleStart, sampleEnd int) ([]float64, error) {
+	if err := s.checkAmplitudeFormat(); err != nil {
+		return nil, err
+	}
 	if trace < 0 || trace >= s.Info.TraceCount {
 		return nil, errors.New("trace index out of range")
 	}
@@ -232,6 +262,9 @@ func (s *File) readTrace(trace int64) ([]float64, error) {
 }
 
 func (s *File) ReadSample(trace int64, sample int) (float64, error) {
+	if err := s.checkAmplitudeFormat(); err != nil {
+		return 0, err
+	}
 	if trace < 0 || trace >= s.Info.TraceCount || sample < 0 || sample >= s.Info.SamplesPerTrace {
 		return 0, errors.New("sample index out of range")
 	}
@@ -334,7 +367,40 @@ type RenderOptions struct {
 	Progress func(done, total int)
 	// Stage is optional and reports coarse sparse-render phases. Like Progress,
 	// callbacks can arrive from worker goroutines.
-	Stage func(RenderStage)
+	Stage             func(RenderStage)
+	readDisplayWindow func(int64, int, int) ([]float64, error)
+	// KeepInvalid preserves non-finite samples as invalid in numeric display
+	// rasters rather than replacing them with a valid zero. Legacy callers
+	// keep their original behavior unless they explicitly opt in.
+	KeepInvalid bool
+	// CaptureDisplayValues receives the immutable pre-palette display raster
+	// after rendering, on the caller's goroutine. It is optional.
+	CaptureDisplayValues func([]float64)
+}
+
+// RenderSectionSnapshotValues uses the existing nearest/smooth and AGC
+// pipeline with an immutable display-only sample source. It never replaces a
+// File reader and is deliberately not available to exports or processing.
+func RenderSectionSnapshotValues(traces []int64, samples int, o RenderOptions, read func(int64, int, int) ([]float64, error)) ([]float64, RenderStats, error) {
+	if read == nil || samples <= 0 {
+		return nil, RenderStats{}, errors.New("invalid display snapshot")
+	}
+	o.ReadStrategy, o.readDisplayWindow = RenderReadStrategy(0), read
+	return (&File{Info: Info{SamplesPerTrace: samples}}).RenderTraceIndicesValues(traces, o)
+}
+
+func (s *File) readSectionDisplayWindow(o RenderOptions, trace int64, first, last int) ([]float64, error) {
+	if o.readDisplayWindow != nil {
+		return o.readDisplayWindow(trace, first, last)
+	}
+	return s.readTraceWindow(trace, first, last)
+}
+
+// MapSectionSnapshot is the ordinary single-panel amplitude mapping.
+func MapSectionSnapshot(values []float64, st *RenderStats, o RenderOptions) []byte {
+	pixels, lo, hi := mapRenderValues(values, st.ObservedMin, st.ObservedMax, o)
+	st.MapMin, st.MapMax = lo, hi
+	return pixels
 }
 
 type RenderStats struct {
@@ -435,7 +501,7 @@ func (s *File) renderColumnsParallel(o RenderOptions, traceForX func(x int) int6
 				tr := traceForX(x)
 				if tr != lastTrace {
 					var err error
-					trace, err = s.readTraceWindow(tr, sm0, sm1)
+					trace, err = s.readSectionDisplayWindow(o, tr, sm0, sm1)
 					if err != nil {
 						errMu.Lock()
 						if firstErr == nil {
@@ -470,6 +536,10 @@ func (s *File) renderColumnsParallel(o RenderOptions, traceForX func(x int) int6
 						v /= rms
 					}
 					if math.IsNaN(v) || math.IsInf(v, 0) {
+						if o.KeepInvalid {
+							vals[y*o.Width+x] = math.NaN()
+							continue
+						}
 						v = 0
 					}
 					vals[y*o.Width+x] = v
@@ -520,25 +590,32 @@ func mapRenderValues(vals []float64, observedMin, observedMax float64, o RenderO
 			g = 49
 		}
 		if len(vals) > 0 && g > 0 {
-			ordered := append([]float64(nil), vals...)
+			ordered := make([]float64, 0, len(vals))
+			for _, v := range vals {
+				if !math.IsNaN(v) && !math.IsInf(v, 0) {
+					ordered = append(ordered, v)
+				}
+			}
 			n := len(ordered)
-			li := int(float64(n) * g / 100.0)
-			hiIdx := int(float64(n) * (100.0 - g) / 100.0)
-			if li < 0 {
-				li = 0
-			}
-			if li >= n {
-				li = n - 1
-			}
-			if hiIdx < 0 {
-				hiIdx = 0
-			}
-			if hiIdx >= n {
-				hiIdx = n - 1
-			}
-			lo, hi = selectFloat64Order(ordered, li), selectFloat64Order(ordered, hiIdx)
-			if hi < lo {
-				lo, hi = hi, lo
+			if n != 0 {
+				li := int(float64(n) * g / 100.0)
+				hiIdx := int(float64(n) * (100.0 - g) / 100.0)
+				if li < 0 {
+					li = 0
+				}
+				if li >= n {
+					li = n - 1
+				}
+				if hiIdx < 0 {
+					hiIdx = 0
+				}
+				if hiIdx >= n {
+					hiIdx = n - 1
+				}
+				lo, hi = selectFloat64Order(ordered, li), selectFloat64Order(ordered, hiIdx)
+				if hi < lo {
+					lo, hi = hi, lo
+				}
 			}
 		}
 	}
@@ -548,6 +625,9 @@ func mapRenderValues(vals []float64, observedMin, observedMax float64, o RenderO
 	pix := make([]byte, len(vals))
 	den := hi - lo
 	for i, v := range vals {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
 		if v > hi {
 			v = hi
 		}
@@ -645,6 +725,10 @@ func shouldUseSmooth(mode DisplayMode, srcW, srcH, dstW, dstH int) bool {
 }
 
 func bilinearResampleGrid(src []float64, srcW, srcH, dstW, dstH int) ([]float64, float64, float64) {
+	return bilinearResampleGridValid(src, srcW, srcH, dstW, dstH, false)
+}
+
+func bilinearResampleGridValid(src []float64, srcW, srcH, dstW, dstH int, keepInvalid bool) ([]float64, float64, float64) {
 	vals := make([]float64, dstW*dstH)
 	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
 		return vals, 0, 0
@@ -690,6 +774,16 @@ func bilinearResampleGrid(src []float64, srcW, srcH, dstW, dstH int) ([]float64,
 			v10 := src[y0*srcW+x1]
 			v01 := src[y1*srcW+x0]
 			v11 := src[y1*srcW+x1]
+			if keepInvalid {
+				// An invalid corner with zero interpolation weight must not
+				// turn an exact valid sample into a missing pixel.
+				if fx == 0 {
+					v10, v11 = v00, v01
+				}
+				if fy == 0 {
+					v01, v11 = v00, v10
+				}
+			}
 			v0 := v00*(1.0-fx) + v10*fx
 			v1 := v01*(1.0-fx) + v11*fx
 			v := v0*(1.0-fy) + v1*fy
@@ -713,7 +807,7 @@ func (s *File) renderInterpolatedTraces(traceIndices []int64, o RenderOptions, s
 	srcH := sm1 - sm0 + 1
 	src := make([]float64, srcW*srcH)
 	for i, tr := range traceIndices {
-		trace, err := s.readTraceWindow(tr, sm0, sm1)
+		trace, err := s.readSectionDisplayWindow(o, tr, sm0, sm1)
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -738,11 +832,14 @@ func (s *File) renderInterpolatedTraces(traceIndices []int64, o RenderOptions, s
 			}
 			if math.IsNaN(v) || math.IsInf(v, 0) {
 				v = 0
+				if o.KeepInvalid {
+					v = math.NaN()
+				}
 			}
 			src[j*srcW+base] = v
 		}
 	}
-	vals, lo, hi := bilinearResampleGrid(src, srcW, srcH, o.Width, o.Height)
+	vals, lo, hi := bilinearResampleGridValid(src, srcW, srcH, o.Width, o.Height, o.KeepInvalid)
 	return vals, lo, hi, nil
 }
 
@@ -776,11 +873,14 @@ func renderInterpolatedDiffGrid(aTraces, bTraces [][]float64, o RenderOptions) (
 			}
 			if math.IsNaN(v) || math.IsInf(v, 0) {
 				v = 0
+				if o.KeepInvalid {
+					v = math.NaN()
+				}
 			}
 			src[j*srcW+i] = v
 		}
 	}
-	return bilinearResampleGrid(src, srcW, srcH, o.Width, o.Height)
+	return bilinearResampleGridValid(src, srcW, srcH, o.Width, o.Height, o.KeepInvalid)
 }
 
 func (s *File) RenderWithOptions(o RenderOptions) ([]byte, RenderStats, error) {
@@ -844,6 +944,9 @@ func (s *File) RenderWithOptions(o RenderOptions) ([]byte, RenderStats, error) {
 	if err != nil {
 		return nil, RenderStats{}, err
 	}
+	if o.CaptureDisplayValues != nil {
+		o.CaptureDisplayValues(vals)
+	}
 	pix, lo, hi := mapRenderValues(vals, observedMin, observedMax, o)
 	st := RenderStats{ObservedMin: observedMin, ObservedMax: observedMax, MapMin: lo, MapMax: hi,
 		TraceStart: tr0, TraceEnd: actualTr1, TraceStep: step, SampleStart: sm0, SampleEnd: sm1}
@@ -905,6 +1008,13 @@ func (s *File) RenderTraceIndices(traceIndices []int64, o RenderOptions) ([]byte
 // compute one shared normalization range for all three orthogonal slices.
 // The returned values already include the requested resampling and AGC rules.
 func (s *File) RenderTraceIndicesValues(traceIndices []int64, o RenderOptions) ([]float64, RenderStats, error) {
+	// Snapshot renders supply already decoded values, have no wire format and
+	// do not enter the coalesced or mapped file paths.
+	if o.readDisplayWindow == nil {
+		if err := s.checkAmplitudeFormat(); err != nil {
+			return nil, RenderStats{}, err
+		}
+	}
 	if o.Width < 2 || o.Height < 2 {
 		return nil, RenderStats{}, errors.New("invalid image dimensions")
 	}
@@ -987,6 +1097,9 @@ func (s *File) RenderTraceIndicesValues(traceIndices []int64, o RenderOptions) (
 	}
 	st.TraceStart = traceIndices[0]
 	st.TraceEnd = traceIndices[len(traceIndices)-1]
+	if o.CaptureDisplayValues != nil {
+		o.CaptureDisplayValues(vals)
+	}
 	return vals, st, nil
 }
 
@@ -1007,6 +1120,21 @@ func MapAmplitudeValues(values []float64, minimum, maximum float64) []byte {
 // sample interval. The residual display range is forced symmetric about zero
 // so positive and negative processing differences remain visually balanced.
 func RenderTraceDifferencePairs(a, b *File, tracesA, tracesB []int64, o RenderOptions) ([]byte, RenderStats, error) {
+	return renderTraceDifferencePairsWindow(a, b, tracesA, tracesB, o, 0)
+}
+
+// RenderTraceDifferencePairsWindowed aligns a derived B section with its source
+// A sample axis. bSampleOffset is A's sample index corresponding to B sample 0.
+// Unlike the legacy entry point it rejects incompatible or uncovered windows;
+// it never clamps B to a different time interval and calls that an A-B residual.
+func RenderTraceDifferencePairsWindowed(a, b *File, tracesA, tracesB []int64, o RenderOptions, bSampleOffset int) ([]byte, RenderStats, error) {
+	if err := ValidateDifferenceWindow(a, b, tracesA, tracesB, o.SampleStart, o.SampleEnd, bSampleOffset); err != nil {
+		return nil, RenderStats{}, err
+	}
+	return renderTraceDifferencePairsWindow(a, b, tracesA, tracesB, o, bSampleOffset)
+}
+
+func renderTraceDifferencePairsWindow(a, b *File, tracesA, tracesB []int64, o RenderOptions, bSampleOffset int) ([]byte, RenderStats, error) {
 	if a == nil || b == nil {
 		return nil, RenderStats{}, errors.New("nil SEG-Y file")
 	}
@@ -1040,15 +1168,20 @@ func RenderTraceDifferencePairs(a, b *File, tracesA, tracesB []int64, o RenderOp
 			if err != nil {
 				return nil, RenderStats{}, err
 			}
-			bGrid[i], err = b.readTraceWindow(tracesB[i], sm0, sm1)
+			bGrid[i], err = b.readTraceWindow(tracesB[i], sm0-bSampleOffset, sm1-bSampleOffset)
 			if err != nil {
 				return nil, RenderStats{}, err
 			}
 		}
 		vals, observedMin, observedMax := renderInterpolatedDiffGrid(aGrid, bGrid, o)
+		if o.CaptureDisplayValues != nil {
+			o.CaptureDisplayValues(vals)
+		}
 		absVals := make([]float64, len(vals))
 		for i, v := range vals {
-			absVals[i] = math.Abs(v)
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				absVals[i] = math.Abs(v)
+			}
 		}
 		sort.Float64s(absVals)
 		g := o.GainPercent
@@ -1076,6 +1209,9 @@ func RenderTraceDifferencePairs(a, b *File, tracesA, tracesB []int64, o RenderOp
 		den := hi - lo
 		pix := make([]byte, len(vals))
 		for i, v := range vals {
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				continue
+			}
 			if v < lo {
 				v = lo
 			}
@@ -1117,7 +1253,7 @@ func RenderTraceDifferencePairs(a, b *File, tracesA, tracesB []int64, o RenderOp
 			if err != nil {
 				return nil, RenderStats{}, err
 			}
-			tb, err = b.readTraceWindow(tracesB[i], sm0, sm1)
+			tb, err = b.readTraceWindow(tracesB[i], sm0-bSampleOffset, sm1-bSampleOffset)
 			if err != nil {
 				return nil, RenderStats{}, err
 			}
@@ -1148,6 +1284,10 @@ func RenderTraceDifferencePairs(a, b *File, tracesA, tracesB []int64, o RenderOp
 				v /= rms
 			}
 			if math.IsNaN(v) || math.IsInf(v, 0) {
+				if o.KeepInvalid {
+					vals[y*o.Width+x] = math.NaN()
+					continue
+				}
 				v = 0
 			}
 			vals[y*o.Width+x] = v
@@ -1162,9 +1302,14 @@ func RenderTraceDifferencePairs(a, b *File, tracesA, tracesB []int64, o RenderOp
 	if math.IsInf(observedMin, 1) {
 		observedMin, observedMax = 0, 0
 	}
+	if o.CaptureDisplayValues != nil {
+		o.CaptureDisplayValues(vals)
+	}
 	absVals := make([]float64, len(vals))
 	for i, v := range vals {
-		absVals[i] = math.Abs(v)
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			absVals[i] = math.Abs(v)
+		}
 	}
 	sort.Float64s(absVals)
 	g := o.GainPercent
@@ -1194,6 +1339,9 @@ func RenderTraceDifferencePairs(a, b *File, tracesA, tracesB []int64, o RenderOp
 	den := hi - lo
 	pix := make([]byte, len(vals))
 	for i, v := range vals {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
 		if v < lo {
 			v = lo
 		}

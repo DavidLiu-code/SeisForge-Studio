@@ -172,30 +172,54 @@ func ComputeAmplitudeSpectrum(samples []float64, sampleIntervalUS int, options A
 	if used < minimum {
 		return AmplitudeResult{}, fmt.Errorf("amplitude spectrum requires at least %d samples", minimum)
 	}
-	for index, value := range samples[:used] {
+	selected := samples[:used]
+	peak, constant := 0.0, true
+	for index, value := range selected {
 		if math.IsNaN(value) || math.IsInf(value, 0) {
 			return AmplitudeResult{}, fmt.Errorf("amplitude spectrum sample %d is not finite", index)
 		}
+		peak = math.Max(peak, math.Abs(value))
+		constant = constant && value == selected[0]
 	}
 
-	mean := 0.0
-	if options.RemoveMean {
-		// Keep the historical summation order so the existing average-spectrum
-		// viewer can adopt this helper without changing its curve.
-		for _, value := range samples[:used] {
-			mean += value
+	var values []complex128
+	rescale := 0
+	if peak != 0 && !(options.RemoveMean && constant) {
+		// The true magnitude can be finite even when a large DC offset, or
+		// an intermediate butterfly, would overflow. Work in an exact
+		// power-of-two-scaled domain only when ordinary arithmetic lacks
+		// headroom (or the input itself has subnormal magnitude).
+		if peak > math.MaxFloat64/(2*float64(used)) || peak < 0x1p-1022 {
+			_, rescale = math.Frexp(peak)
+		}
+		values = make([]complex128, nfft)
+		anchor := 0.0
+		if options.RemoveMean && rescale != 0 {
+			anchor = math.Ldexp(selected[0], -rescale)
+		}
+		mean := 0.0
+		for i, value := range selected {
+			if rescale != 0 {
+				value = math.Ldexp(value, -rescale)
+			}
+			value -= anchor
+			values[i] = complex(value, 0)
+			if options.RemoveMean {
+				// Preserve summation order on the ordinary path. Subtract an
+				// anchor on the scaled path so nearby weak AC is not lost.
+				mean += value
+			}
 		}
 		mean /= float64(used)
-	}
-	values := make([]complex128, nfft)
-	for index, value := range samples[:used] {
-		window := 1.0
-		if options.ApplyHann && used > 1 {
-			window = 0.5 - 0.5*math.Cos(2*math.Pi*float64(index)/float64(used-1))
+		for index := range selected {
+			window := 1.0
+			if options.ApplyHann && used > 1 {
+				window = 0.5 - 0.5*math.Cos(2*math.Pi*float64(index)/float64(used-1))
+			}
+			values[index] = complex((real(values[index])-mean)*window, 0)
 		}
-		values[index] = complex((value-mean)*window, 0)
+		fftRadix2(values)
 	}
-	fftRadix2(values)
 
 	binCount := nfft/2 + 1
 	result := AmplitudeResult{
@@ -209,7 +233,16 @@ func ComputeAmplitudeSpectrum(samples []float64, sampleIntervalUS int, options A
 	frequencyStep := 1e6 / (float64(nfft) * float64(sampleIntervalUS))
 	for bin := 0; bin < binCount; bin++ {
 		result.FrequencyHz[bin] = float64(bin) * frequencyStep
-		result.LinearAmplitude[bin] = math.Hypot(real(values[bin]), imag(values[bin]))
+		if values != nil {
+			amplitude := math.Hypot(real(values[bin]), imag(values[bin]))
+			if rescale != 0 {
+				amplitude = math.Ldexp(amplitude, rescale)
+			}
+			if math.IsNaN(amplitude) || math.IsInf(amplitude, 0) {
+				return AmplitudeResult{}, fmt.Errorf("FFT magnitude at bin %d exceeds finite float64 range", bin)
+			}
+			result.LinearAmplitude[bin] = amplitude
+		}
 	}
 	return result, nil
 }

@@ -1,6 +1,9 @@
 package segy
 
-import "sync/atomic"
+import (
+	"os"
+	"sync/atomic"
+)
 
 const maximumMappedReaders = 4
 
@@ -27,8 +30,14 @@ func (s *File) ensureReadMapping() ([]byte, bool) {
 		return nil, false
 	}
 	s.mappingTried = true
+	native, ok := s.f.(*os.File)
+	if !ok {
+		// Artifact-backed sections supply bounded ReadAt windows, not an OS
+		// mapping of an invented SEG-Y file.
+		return nil, false
+	}
 	mappedReaderSemaphore <- struct{}{}
-	data, closeView, err := platformMapReadOnly(s.f, s.Info.FileSize)
+	data, closeView, err := platformMapReadOnly(native, s.Info.FileSize)
 	if err != nil || len(data) != int(s.Info.FileSize) {
 		if closeView != nil {
 			_ = closeView()
