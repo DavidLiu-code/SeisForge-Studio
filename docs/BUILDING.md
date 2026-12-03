@@ -40,7 +40,7 @@ gofmt -d $goFiles.FullName
 推荐使用仓库脚本：
 
 ```powershell
-.\build_windows_release.cmd -Output SeisForgeStudio_v1.10.4_compare_x64.exe
+.\build_windows_release.cmd -Output SeisForgeStudio_v1.10.6_x64.exe
 ```
 
 也可以直接运行 PowerShell 脚本：
@@ -48,7 +48,7 @@ gofmt -d $goFiles.FullName
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass `
   -File .\build_windows_release.ps1 `
-  -Output SeisForgeStudio_v1.10.4_compare_x64.exe
+  -Output SeisForgeStudio_v1.10.6_x64.exe
 ```
 
 脚本会：

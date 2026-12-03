@@ -1,5 +1,5 @@
 param(
-    [string]$Output = "SeisForgeStudio_v1.10.5_x64.exe"
+    [string]$Output = "SeisForgeStudio_v1.10.6_x64.exe"
 )
 
 $ErrorActionPreference = "Stop"

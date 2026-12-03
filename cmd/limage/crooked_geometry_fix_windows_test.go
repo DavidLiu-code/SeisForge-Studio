@@ -233,7 +233,7 @@ func TestWindowsReleaseIdentity(t *testing.T) {
 	if APP_NAME != "SeisForge Studio" {
 		t.Fatalf("unexpected application name: %q", APP_NAME)
 	}
-	if APP_VERSION != "1.10.5" {
+	if APP_VERSION != "1.10.6" {
 		t.Fatalf("unexpected application version: %q", APP_VERSION)
 	}
 	build, err := os.ReadFile(filepath.Join("..", "..", "build_windows_release.ps1"))
