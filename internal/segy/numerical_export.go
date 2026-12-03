@@ -247,8 +247,7 @@ func (s *File) exportNumericalSection(ctx context.Context, path string, o Numeri
 				// The public reader uses the base Delay word in milliseconds.
 				// Do not produce a cropped external time axis that disagrees
 				// with its inherited non-unity SEG-Y trace time scalar.
-				if scalar := signed16(th[214:216], s.Info.Endian); scalar != 0 && scalar != 1 && scalar != -1 &&
-					(s.metadataOpenBinary[300] != 0 || s.metadataOpenBinary[301] != 0) {
+				if s.hasDeclaredNonUnityTimeScalar(th) {
 					return fmt.Errorf("trace %d uses a non-unity SEG-Y time scalar; exact source-header cropping is unsupported", row.Trace+1)
 				}
 				putI16(th[108:110], int16(t0/1000), s.Info.Endian)

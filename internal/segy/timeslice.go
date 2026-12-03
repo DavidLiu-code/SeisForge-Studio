@@ -3,6 +3,7 @@ package segy
 import (
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"time"
@@ -37,6 +38,9 @@ type slabLoad struct {
 type TimeSliceCache struct {
 	file         *File
 	geom         *GeometryIndex
+	axis         *TraceSampleClock
+	diffFile     *File
+	diffTraces   []int64
 	blockSamples int
 	maxBlocks    int
 	workers      int
@@ -76,6 +80,31 @@ func NewTimeSliceCache(f *File, g *GeometryIndex) *TimeSliceCache {
 		blocks: make(map[int]*timeSlab), loading: make(map[int]*slabLoad)}
 }
 
+// NewAlignedTimeSliceCache indexes slabs on the physical reference axis of a
+// volume. Existing callers of NewTimeSliceCache keep their local-index API.
+func NewAlignedTimeSliceCache(f *File, g *GeometryIndex, axis TraceSampleClock) *TimeSliceCache {
+	c := NewTimeSliceCache(f, g)
+	c.axis = &axis
+	return c
+}
+
+// NewAlignedDifferenceTimeSliceCache samples A−B in float64 before the final
+// time-slice raster conversion. tracesB is immutable in A's geometry order;
+// a negative entry means there is no unique corresponding B trace.
+func NewAlignedDifferenceTimeSliceCache(a, b *File, g *GeometryIndex, axis TraceSampleClock, tracesB []int64) *TimeSliceCache {
+	c := NewAlignedTimeSliceCache(a, g, axis)
+	c.diffFile, c.diffTraces = b, tracesB
+	c.maxBlocks = 1 // The Compare view already owns each side's three slabs.
+	return c
+}
+
+func (c *TimeSliceCache) sampleCount() int {
+	if c.axis != nil {
+		return c.axis.SampleCount
+	}
+	return c.file.Info.SamplesPerTrace
+}
+
 func (c *TimeSliceCache) BlockSamples() int { return c.blockSamples }
 
 func (c *TimeSliceCache) blockStart(sample int) int {
@@ -101,7 +130,7 @@ func (c *TimeSliceCache) touchLocked(start int) {
 }
 
 func (c *TimeSliceCache) GetSliceCached(sample int) ([]float32, bool) {
-	if sample < 0 || sample >= c.file.Info.SamplesPerTrace {
+	if sample < 0 || sample >= c.sampleCount() {
 		return nil, false
 	}
 	start := c.blockStart(sample)
@@ -119,14 +148,14 @@ func (c *TimeSliceCache) GetSliceCached(sample int) ([]float32, bool) {
 
 func (c *TimeSliceCache) GetSlice(sample int) ([]float32, TimeSliceBlockStats, error) {
 	started := time.Now()
-	if sample < 0 || sample >= c.file.Info.SamplesPerTrace {
+	if sample < 0 || sample >= c.sampleCount() {
 		return nil, TimeSliceBlockStats{}, errors.New("time-slice sample out of range")
 	}
 	if v, ok := c.GetSliceCached(sample); ok {
 		s := c.blockStart(sample)
 		end := s + c.blockSamples - 1
-		if end >= c.file.Info.SamplesPerTrace {
-			end = c.file.Info.SamplesPerTrace - 1
+		if end >= c.sampleCount() {
+			end = c.sampleCount() - 1
 		}
 		return v, TimeSliceBlockStats{CacheHit: true, BlockStart: s, BlockEnd: end, Duration: time.Since(started), BlockSamples: end - s + 1}, nil
 	}
@@ -170,8 +199,8 @@ func (c *TimeSliceCache) loadBlock(start int) (*timeSlab, error) {
 		return nil, err
 	}
 	end := start + c.blockSamples - 1
-	if end >= c.file.Info.SamplesPerTrace {
-		end = c.file.Info.SamplesPerTrace - 1
+	if end >= c.sampleCount() {
+		end = c.sampleCount() - 1
 	}
 	if start < 0 || start > end {
 		return nil, errors.New("invalid time slab")
@@ -180,6 +209,9 @@ func (c *TimeSliceCache) loadBlock(start int) (*timeSlab, error) {
 	ntr := len(c.geom.TraceNumbers)
 	if ntr == 0 {
 		return nil, errors.New("empty geometry index")
+	}
+	if c.diffFile != nil && len(c.diffTraces) != ntr {
+		return nil, errors.New("difference time slice trace pairs do not match geometry")
 	}
 	values := make([]float32, ns*ntr)
 	jobs := make(chan int, c.workers*4)
@@ -192,19 +224,52 @@ func (c *TimeSliceCache) loadBlock(start int) (*timeSlab, error) {
 		go func() {
 			defer wg.Done()
 			raw := make([]byte, ns*bps)
+			setErr := func(err error) {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+			}
 			for i := range jobs {
 				tr := c.geom.TraceNumbers[i]
-				off := c.file.Info.DataStart + tr*c.file.Info.TraceBytes + 240 + int64(start*bps)
-				if _, err := c.file.f.ReadAt(raw, off); err != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = err
+				if c.diffFile != nil {
+					v, err := ReadVolumeDifferenceWindow(c.file, c.diffFile, *c.axis, tr, c.diffTraces[i], start, end)
+					if err != nil {
+						setErr(err)
+						continue
 					}
-					errMu.Unlock()
+					for s, x := range v {
+						values[s*ntr+i] = float32(x)
+					}
 					continue
 				}
-				for s := 0; s < ns; s++ {
-					values[s*ntr+i] = float32(decodeSample(raw[s*bps:(s+1)*bps], c.file.Info.FormatCode, c.file.Info.Endian))
+				localFirst, localLast, outputOffset := start, end, 0
+				if c.axis != nil {
+					clock, err := c.file.ExportTraceSampleClock(tr)
+					if err != nil {
+						setErr(err)
+						continue
+					}
+					var ok bool
+					outputOffset, localFirst, localLast, ok = volumeClockWindow(*c.axis, clock, start, end)
+					if !ok || outputOffset != 0 || localLast-localFirst+1 != ns {
+						for s := 0; s < ns; s++ {
+							values[s*ntr+i] = float32(math.NaN())
+						}
+					}
+					if !ok {
+						continue
+					}
+				}
+				count := localLast - localFirst + 1
+				off := c.file.Info.DataStart + tr*c.file.Info.TraceBytes + 240 + int64(localFirst*bps)
+				if _, err := c.file.f.ReadAt(raw[:count*bps], off); err != nil {
+					setErr(err)
+					continue
+				}
+				for s := 0; s < count; s++ {
+					values[(s+outputOffset)*ntr+i] = float32(decodeSample(raw[s*bps:(s+1)*bps], c.file.Info.FormatCode, c.file.Info.Endian))
 				}
 			}
 		}()
@@ -223,7 +288,7 @@ func (c *TimeSliceCache) loadBlock(start int) (*timeSlab, error) {
 // Prefetch asynchronously warms the block containing sample. Duplicate loads
 // are coalesced by GetSlice.
 func (c *TimeSliceCache) Prefetch(sample int) {
-	if sample < 0 || sample >= c.file.Info.SamplesPerTrace {
+	if sample < 0 || sample >= c.sampleCount() {
 		return
 	}
 	if _, ok := c.GetSliceCached(sample); ok {
