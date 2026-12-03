@@ -653,10 +653,7 @@ func profileWorkspaceMenu(owner uintptr, key string, x, y int, add func(int, str
 	actions := map[int]func() error{}
 	item := func(id int, label string, fn func() error) { add(id, label); actions[id] = fn }
 	item(20, "显示大小…", func() error {
-		displayOpenEditor(owner, key, "", false)
-		if o := displayOwners[owner]; o != nil && o.editor != nil {
-			displayEditorCommand(o.editor, deProfileSize, 0)
-		}
+		profileOpenSizeEditor(owner, key)
 		return nil
 	})
 	item(21, "钉住此点", func() error {

@@ -591,6 +591,9 @@ type displayEditorRangeTarget struct {
 }
 
 func displayEditorRangeHit(w *displayEditor, x, y int) (displayEditorRangeTarget, bool) {
+	if w.profileSize {
+		return displayEditorRangeTarget{}, false
+	}
 	var hit displayEditorRangeTarget
 	if w.section != displayPageRange || w.invalid || !w.pageColor && (w.unit.StyleOnly || displayEditorPoststackLinked(w)) {
 		return hit, false
@@ -666,6 +669,9 @@ func displayEditorNodeHit(w *displayEditor, x, y int, shown displaycore.Range, m
 }
 
 func displayEditorCursor(w *displayEditor, x, y int) uintptr {
+	if w.profileSize {
+		return IDC_ARROW
+	}
 	if w.rangeDragging {
 		if w.rangeDragMode == displaycore.DragWhole {
 			return IDC_SIZEALL

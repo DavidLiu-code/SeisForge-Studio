@@ -30,12 +30,12 @@ var poststackToolbarTipText = map[int]string{
 	ID_MARK:             "打开显示设置的色标页",
 	ID_DATA:             "查看数据信息",
 	ID_PARAMS:           "显示参数：数据增益 0–49%；Q +1%，W −1%",
-	ID_ZOOM:             "框选缩放；滚轮按光标缩放；右击选双轴、仅横轴、仅纵轴",
+	ID_ZOOM:             "框选缩放；双击取消放大，Ctrl＋双击单道分析；右击选择缩放轴",
 	ID_ORIGIN:           "全图；右击：上一个视图、我的常用比例、拖动性能",
 	ID_MAIL:             "反馈问题或建议",
 	ID_UPDATE:           "检查更新",
 	ID_ABOUT:            "关于 SeisForge Studio",
-	ID_COMPARE:          "左键：进入 A/B 对比或返回 A 的单幅剖面；右键：选择并排、翻看、卷帘或叠加",
+	ID_COMPARE:          "左键：进入或退出对比；右键：并排、翻看、卷帘、叠加或地震与属性",
 	ID_VOLUME:           "打开三维体视图",
 	IDCMP_B:             "加载文件作为 B",
 	IDCMP_CADZOW:        "打开独立算法处理窗口，不会立即运行",
@@ -43,6 +43,7 @@ var poststackToolbarTipText = map[int]string{
 	IDCMP_DIFF:          "显示或隐藏 A−B 差值",
 	IDCMP_SPECTRUM:      "频谱分析：查看当前剖面的频谱",
 	IDCMP_EXPORT:        "导出当前剖面",
+	IDCMP_ATTRIBUTE:     "属性提取与对比",
 	IDCMP_TRACE_INSPECT: "单道分析：在剖面中选取一道；Esc 退出选道",
 }
 
@@ -53,7 +54,8 @@ var poststackVectorLabels = map[int]string{
 	ID_ZOOM: "框选缩放", ID_ORIGIN: "复位视图", ID_MAIL: "反馈问题或建议", ID_UPDATE: "检查更新", ID_ABOUT: "关于 SeisForge Studio",
 	ID_COMPARE: "进入 A/B 剖面对比", ID_VOLUME: "打开三维体视图",
 	IDCMP_SPECTRUM: "频谱分析", IDCMP_TRACE_INSPECT: "单道分析", IDCMP_EXPORT: "导出当前剖面",
-	IDCMP_B: "加载文件作为 B", IDCMP_CADZOW: "打开独立算法处理窗口", IDCMP_CLOSE_B: "关闭当前 B，保留 A",
+	IDCMP_ATTRIBUTE: "属性提取与对比",
+	IDCMP_B:         "加载文件作为 B", IDCMP_CADZOW: "打开独立算法处理窗口", IDCMP_CLOSE_B: "关闭当前 B，保留 A",
 	IDCMP_DIFF: "显示或隐藏 A−B 差值", IDCMP_REFRESH: "复位当前视图范围", IDCMP_AUTOGEOM: "打开几何设置",
 }
 
@@ -452,6 +454,11 @@ func drawPoststackToolButton(hwnd uintptr, id int, dc uintptr, r RECT, state uin
 	case IDCMP_TRACE_INSPECT:
 		line(6, 0, 6, 12)
 		path(6, 0, 8, 2, 3, 4, 10, 6, 2, 8, 7, 10, 6, 12)
+	case IDCMP_ATTRIBUTE:
+		path(1, 1, 1, 11, 12, 11)
+		path(2, 8, 4, 6, 6, 8, 9, 3, 12, 5)
+		line(4, 2, 4, 4)
+		line(3, 3, 5, 3)
 	case IDCMP_EXPORT:
 		path(1, 2, 1, 11, 9, 11, 9, 8)
 		line(4, 5, 12, 5)
@@ -508,6 +515,76 @@ type poststackToolbarResources struct {
 	tooltip  uintptr
 	text     runtime.Pinner
 	pathTips [5]poststackToolbarPathTip
+	plotTips [6]poststackPlotTip
+}
+
+type poststackPlotTip struct {
+	box   RECT
+	value string
+	text  *uint16
+	pin   runtime.Pinner
+}
+
+// Collected only during the visible Compare scene, never during BMP export.
+var poststackSceneTips struct {
+	dc uintptr
+	n  int
+}
+
+func beginPoststackSceneTips(dc uintptr) func() {
+	poststackSceneTips.dc, poststackSceneTips.n = dc, 0
+	return func() {
+		for i := poststackSceneTips.n; i < 6; i++ {
+			cc.toolbar.setPlotTip(compareHwnd, i, RECT{}, "")
+		}
+		poststackSceneTips.dc = 0
+	}
+}
+
+func addPoststackSceneTip(dc uintptr, box RECT, value string) {
+	if dc == 0 || dc != poststackSceneTips.dc || poststackSceneTips.n >= 6 {
+		return
+	}
+	cc.toolbar.setPlotTip(compareHwnd, poststackSceneTips.n, box, value)
+	poststackSceneTips.n++
+}
+
+func (r *poststackToolbarResources) setPlotTip(owner uintptr, slot int, box RECT, value string) {
+	if r == nil || r.tooltip == 0 || owner == 0 {
+		return
+	}
+	if box.Right <= box.Left || box.Bottom <= box.Top {
+		value = ""
+	}
+	tip := &r.plotTips[slot]
+	if tip.value == value && (value == "" || tip.box == box) {
+		return
+	}
+	info := makePoststackToolInfo(owner, uintptr(5501+slot), nil)
+	info.flags = poststackTTFSubclass
+	if tip.text != nil {
+		pSendMessageW.Call(r.tooltip, poststackTTMDelToolW, 0, uintptr(unsafe.Pointer(&info)))
+		tip.pin.Unpin()
+		tip.text, tip.value = nil, ""
+	}
+	if value == "" {
+		return
+	}
+	font, _, _ := pSendMessageW.Call(r.tooltip, 0x0031 /* WM_GETFONT */, 0, 0)
+	if font == 0 {
+		font, _, _ = pGetStockObject.Call(DEFAULT_GUI_FONT)
+	}
+	measure, release := poststackToolbarFontMeasure(font)
+	tip.text = u16(wrapPoststackPathTip(value, 640, measure))
+	release()
+	tip.pin.Pin(tip.text)
+	info.rect, info.text = box, tip.text
+	if ok, _, _ := pSendMessageW.Call(r.tooltip, poststackTTMAddToolW, 0, uintptr(unsafe.Pointer(&info))); ok == 0 {
+		tip.pin.Unpin()
+		tip.text = nil
+		return
+	}
+	tip.box, tip.value = box, value
 }
 
 func poststackPathCaption(role, path string, _ int, _ func(string) int) string {
@@ -708,5 +785,10 @@ func (r *poststackToolbarResources) close() {
 		tip := &r.pathTips[i]
 		tip.pin.Unpin()
 		tip.text, tip.path, tip.control = nil, "", 0
+	}
+	for i := range r.plotTips {
+		tip := &r.plotTips[i]
+		tip.pin.Unpin()
+		tip.text, tip.value, tip.box = nil, "", RECT{}
 	}
 }

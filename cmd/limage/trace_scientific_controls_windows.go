@@ -50,6 +50,7 @@ type traceScientificControls struct {
 
 type traceScientificDisplay struct {
 	visible                            [3]bool
+	attributeVisible                   bool // independent of the ordinary A/B/Δ checkboxes
 	mode                               segyanalysis.AmplitudeScaleMode
 	manual                             segyanalysis.DisplayRange
 	symmetric, hasManual               bool
@@ -63,7 +64,7 @@ type traceScientificDisplay struct {
 	ampFieldRange segyanalysis.DisplayRange
 }
 
-var traceScientificStyle = traceScientificDisplay{visible: [3]bool{true, true, true}, symmetric: true, mode: segyanalysis.ScaleFull,
+var traceScientificStyle = traceScientificDisplay{visible: [3]bool{true, true, true}, attributeVisible: true, symmetric: true, mode: segyanalysis.ScaleFull,
 	options: traceScientificPlotOptions{TimeInMS: true, ResearchStyle: true}}
 
 type traceScientificStylePreference struct {
@@ -105,14 +106,6 @@ func persistTraceScientificStylePreference() {
 
 var traceScientificActiveScene traceScientificScene
 var traceScientificContentTop int
-var traceScientificDrag struct {
-	active            bool
-	plot              traceScientificBounds
-	y                 int
-	time, frequency   segyanalysis.DisplayRange
-	spectrum, reverse bool
-	x                 int
-}
 
 func traceScientificButton(id, icon int, label, name string, toggle ...bool) uintptr {
 	u := &traceAnalysisUI.scientific
@@ -134,6 +127,39 @@ func createTraceToolbarLabel(owner uintptr, text string) uintptr {
 	// Center the native text vertically within that row, but keep it left-aligned.
 	const centerImage, notify = 0x0200, 0x0100 // SS_CENTERIMAGE, SS_NOTIFY
 	return createCtrl(owner, "STATIC", text, WS_CHILD|centerImage|notify, 0, 0, 0, 0, 0)
+}
+
+func traceScientificCheckboxRoleNames(s traceAnalysisSelection) [3]string {
+	if s.Attribute == nil {
+		return [3]string{"A", "B", "A−B"}
+	}
+	var roles [3]string
+	if len(s.Targets) != 0 {
+		role := traceScientificRole(s.Targets[0].Role)
+		roles[boolToInt(role == "B")] = role
+	}
+	return roles
+}
+
+func traceScientificCheckboxCaption(role string) string {
+	if role == "A−B" {
+		return "差 A−B"
+	}
+	return role
+}
+
+func traceScientificDisplayedSelection() traceAnalysisSelection {
+	if traceAnalysisCurrent != nil {
+		return traceAnalysisCurrent.selection
+	}
+	return traceAnalysisSelectionCurrent
+}
+
+func (s traceScientificDisplay) roleChecked(selection traceAnalysisSelection, i int) bool {
+	if selection.Attribute != nil {
+		return s.attributeVisible
+	}
+	return s.visible[i]
 }
 
 func createTraceScientificControls() {
@@ -302,7 +328,14 @@ func layoutTraceScientificControls(width, height int) traceScientificBar {
 	rowBreak()
 	alignTop = false
 	if traceAnalysisPage == 2 {
-		put([]traceScientificPlacement{p(u.checks[0], 43), p(u.checks[1], 43), p(u.checks[2], 76), c(u.layout, 104), c(traceAnalysisUI.scale, 149)}, []traceScientificPlacement{p(u.waveCfg, 85), p(u.reset, 105)}, []traceScientificPlacement{p(traceAnalysisUI.copy, 56), p(u.save, 56), p(traceAnalysisUI.close, 56)})
+		choices := make([]traceScientificPlacement, 0, 5)
+		for i, role := range traceScientificCheckboxRoleNames(traceScientificDisplayedSelection()) {
+			if role != "" {
+				choices = append(choices, p(u.checks[i], max([3]float64{43, 43, 76}[i], labelWidth(traceScientificCheckboxCaption(role), 24)+19)))
+			}
+		}
+		choices = append(choices, c(u.layout, 104), c(traceAnalysisUI.scale, 149))
+		put(choices, []traceScientificPlacement{p(u.waveCfg, 85), p(u.reset, 105)}, []traceScientificPlacement{p(traceAnalysisUI.copy, 56), p(u.save, 56), p(traceAnalysisUI.close, 56)})
 		rowBreak()
 	}
 	bar := traceScientificBar{tabs: y, tabHeight: px(28), content: y + px(31)}
@@ -411,7 +444,7 @@ func refreshTraceScientificUI() {
 	for _, h := range []uintptr{u.scopeFirst, u.scopeLast, u.scopeApply} {
 		pEnableWindow.Call(h, uintptr(boolToInt(!traceAnalysisPending)))
 	}
-	showControls([]uintptr{u.checks[0], u.checks[1], u.checks[2], u.layout, traceAnalysisUI.scale, u.reset, u.waveCfg, u.specCfg, u.save, u.exportCfg, u.info}, analysis)
+	showControls([]uintptr{u.layout, traceAnalysisUI.scale, u.reset, u.waveCfg, u.specCfg, u.save, u.exportCfg, u.info}, analysis)
 	showControls([]uintptr{u.ampLabel, u.ampLo, u.ampHi, u.symmetric, u.gainLabel, u.gain, u.splitLabel, u.split, u.timeUnits, u.widthLabel, u.widthEdit, u.curveStyle, u.applyAmp}, analysis && traceScientificStyle.waveOpen)
 	showControls([]uintptr{u.specMode, u.hzLabel, u.hzLo, u.hzHi, u.levelLabel, u.levelLo, u.levelHi, u.applySpec, u.resetSpec}, analysis && traceScientificStyle.spectrumOpen)
 	showControls([]uintptr{u.preset, u.wxLabel, u.wx, u.hxLabel, u.hx, u.dpiLabel, u.dpi}, analysis && traceScientificStyle.exportOpen)
@@ -433,16 +466,23 @@ func refreshTraceScientificUI() {
 	}
 	setText(u.warning, status)
 	showControls([]uintptr{u.warning}, analysis && status != "")
-	for i, role := range []string{"A", "B", "A−B"} {
-		pEnableWindow.Call(u.checks[i], uintptr(boolToInt(traceScientificHasRole(role))))
-		pSendMessageW.Call(u.checks[i], BM_SETCHECK, uintptr(boolToInt(traceScientificStyle.visible[i] && traceScientificHasRole(role))), 0)
+	shown := traceScientificDisplayedSelection()
+	for i, role := range traceScientificCheckboxRoleNames(shown) {
+		available := role != "" && traceScientificHasRole(role)
+		// The text of the native BUTTON is also its accessible name.
+		setText(u.checks[i], traceScientificCheckboxCaption(role))
+		showControls([]uintptr{u.checks[i]}, analysis && role != "")
+		pEnableWindow.Call(u.checks[i], uintptr(boolToInt(available)))
+		pSendMessageW.Call(u.checks[i], BM_SETCHECK, uintptr(boolToInt(available && traceScientificStyle.roleChecked(shown, i))), 0)
 	}
 	if traceAnalysisCurrent != nil {
 		setText(u.info, traceScientificIdentityText(traceAnalysisCurrent))
 	} else {
 		setText(u.info, "等待所选道样点与频谱")
 	}
-	if a := traceAnalysisSelectionCurrent.Anchor; a.Owner != 0 {
+	if shown.Attribute != nil && len(shown.Targets) > 0 {
+		setText(traceAnalysisUI.numberLabel, shown.Targets[0].Role+" 物理道号")
+	} else if a := traceAnalysisSelectionCurrent.Anchor; a.Owner != 0 {
 		setText(traceAnalysisUI.numberLabel, a.Role+" 物理道号")
 		if traceAnalysisPending || getText(traceAnalysisUI.number) == "" {
 			setText(traceAnalysisUI.number, strconv.FormatInt(a.Trace+1, 10))
@@ -588,6 +628,7 @@ func traceScientificChooseScale() {
 }
 
 func traceScientificRepaint() {
+	traceScientificCancelGesture(traceAnalysisHwnd, true)
 	refreshTraceScientificUI()
 	pRedrawWindow.Call(traceAnalysisHwnd, 0, 0, RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN)
 }
@@ -656,7 +697,15 @@ func traceScientificFillExportFields() {
 func traceScientificCommand(id, notify int) {
 	u, d := &traceAnalysisUI.scientific, &traceScientificStyle
 	if id >= idTraceShowA && id <= idTraceShowDiff && notify == 0 {
-		d.visible[id-idTraceShowA] = isChecked(u.checks[id-idTraceShowA])
+		i := id - idTraceShowA
+		if shown := traceScientificDisplayedSelection(); shown.Attribute != nil {
+			if traceScientificCheckboxRoleNames(shown)[i] == "" {
+				return
+			}
+			d.attributeVisible = isChecked(u.checks[i])
+		} else {
+			d.visible[i] = isChecked(u.checks[i])
+		}
 		traceScientificRepaint()
 		return
 	}
@@ -783,8 +832,8 @@ func traceScientificOptions(r *traceAnalysisResult) traceScientificPlotOptions {
 	o.Title = traceScientificIdentityText(r)
 	o.HideSceneTitle = true
 	o.VisibleRoles = make([]string, 0, 3)
-	for i, role := range []string{"A", "B", "A−B"} {
-		if traceScientificStyle.visible[i] {
+	for i, role := range traceScientificCheckboxRoleNames(r.selection) {
+		if role != "" && traceScientificStyle.roleChecked(r.selection, i) {
 			o.VisibleRoles = append(o.VisibleRoles, role)
 		}
 	}
@@ -813,13 +862,7 @@ func traceScientificOptions(r *traceAnalysisResult) traceScientificPlotOptions {
 func traceScientificResetTimeView() {
 	traceScientificStyle.options.TimeSet = false
 	traceScientificStyle.zoom.waveY = displaycore.Range{}
-	if !traceScientificBox.spectrum {
-		traceScientificCancelBox(traceAnalysisHwnd, true)
-	}
-	if traceScientificDrag.active && !traceScientificDrag.spectrum {
-		traceScientificDrag.active = false
-		pReleaseCapture.Call()
-	}
+	traceScientificCancelGesture(traceAnalysisHwnd, true)
 }
 
 func changeScientificTrace(delta int64, fromEdit bool) {
@@ -950,10 +993,11 @@ func traceScientificSaveFigure() {
 }
 
 func traceScientificMouse(h uintptr, msg uint32, wParam, lParam uintptr) bool {
-	if msg == 0x0215 || msg == 0x001F {
-		traceScientificDrag.active = false
-		traceScientificCancelBox(h, msg == 0x001F)
-		return false
+	if msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE || msg == WM_KILLFOCUS {
+		if msg == WM_CAPTURECHANGED && lParam == h {
+			return false // not a loss to another window
+		}
+		return traceScientificCancelGesture(h, msg != WM_CAPTURECHANGED)
 	}
 	if traceAnalysisPage != 2 || traceAnalysisCurrent == nil || traceAnalysisCurrent.snapshot == nil {
 		return false
@@ -965,36 +1009,28 @@ func traceScientificMouse(h uintptr, msg uint32, wParam, lParam uintptr) bool {
 		x, y = int(p.X), int(p.Y)
 	}
 	y -= traceScientificContentTop
-	if traceScientificMouseBox(h, msg, traceScientificPoint{float64(x), float64(y)}) {
+	p := traceScientificPoint{float64(x), float64(y)}
+	if traceScientificMouseBox(h, msg, wParam, p) {
 		return true
 	}
 	s := &traceScientificActiveScene
 	inside := func(r traceScientificBounds) bool {
 		return float64(x) >= r.l && float64(x) <= r.r && float64(y) >= r.t && float64(y) <= r.b
 	}
-	if msg == WM_RBUTTONUP && traceScientificDrag.active {
-		traceScientificDrag.active = false
-		pReleaseCapture.Call()
-		return true
-	}
-	z := &traceScientificStyle.zoom
-	if msg == WM_MOUSEMOVE && traceScientificDrag.active {
-		d := traceScientificDrag
-		direction := 1.0
-		if d.reverse {
-			direction = -1
+	if traceScientificPan.owner == h {
+		switch msg {
+		case WM_RBUTTONUP:
+			traceScientificPan.apply(h, p)
+			return traceScientificCancelGesture(h, true)
+		case WM_MOUSEMOVE:
+			if wParam&2 == 0 { // MK_RBUTTON
+				return traceScientificCancelGesture(h, true)
+			}
+			traceScientificPan.apply(h, p)
+			return true
+		case WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_MOUSEWHEEL:
+			return true
 		}
-		if d.spectrum {
-			delta := direction * float64(d.x-x) / max(1, d.plot.width()) * (d.frequency.Max - d.frequency.Min)
-			width := d.frequency.Max - d.frequency.Min
-			lo := max(0, d.frequency.Min+delta)
-			z.specX = displaycore.Range{Min: lo, Max: lo + width}
-		} else {
-			delta := direction * float64(d.y-y) / max(1, d.plot.height()) * (d.time.Max - d.time.Min)
-			z.waveY = displaycore.Range{Min: (d.time.Min + delta) / 1e6, Max: (d.time.Max + delta) / 1e6}
-		}
-		pInvalidateRect.Call(h, 0, 0)
-		return true
 	}
 	var r traceScientificBounds
 	spec, in := false, false
@@ -1011,42 +1047,53 @@ func traceScientificMouse(h uintptr, msg uint32, wParam, lParam uintptr) bool {
 	if !in || msg != WM_MOUSEWHEEL && msg != WM_RBUTTONDOWN {
 		return false
 	}
-	d := traceScientificPlotData(traceAnalysisCurrent, traceScientificOptions(traceAnalysisCurrent))
-	reverse := d.axes[0].y.Reverse
+	axis := s.effectiveAxes[0].y
+	fraction := (p.y - r.t) / max(1, r.height())
+	reverse := axis.Down == axis.Reverse
+	recent := traceScientificStyle.zoom.waveY
 	if spec {
-		reverse = d.axes[1].x.Reverse
+		axis = s.effectiveAxes[1].x
+		fraction = (p.x - r.l) / max(1, r.width())
+		reverse = axis.Reverse
+		recent = traceScientificStyle.zoom.specX
+	}
+	if recent.Valid() {
+		axis.View = recent // preserve multiple wheel events queued before one paint
+	}
+	if !axis.View.Valid() {
+		return true
 	}
 	if msg == WM_RBUTTONDOWN {
-		traceScientificDrag.active, traceScientificDrag.plot, traceScientificDrag.spectrum = true, r, spec
-		traceScientificDrag.reverse = reverse
-		traceScientificDrag.y, traceScientificDrag.x = y, x
-		traceScientificDrag.time = segyanalysis.DisplayRange{Min: d.time.Min, Max: d.time.Max}
-		traceScientificDrag.frequency = segyanalysis.DisplayRange{Min: d.frequency.Min, Max: d.frequency.Max}
+		pSetFocus.Call(h)
+		traceScientificPan = traceScientificPanDrag{owner: h, plot: r, start: p, spectrum: spec, axis: axis, original: traceScientificStyle.zoom}
 		pSetCapture.Call(h)
 		return true
 	}
 	factor := 1.25
-	if int16(wParam>>16) > 0 {
+	switch {
+	case int16(wParam>>16) > 0:
 		factor = .8
+	case int16(wParam>>16) == 0:
+		return true
 	}
-	zoom := func(lo, hi, f float64) (float64, float64) {
-		if reverse {
-			f = 1 - f
-		}
-		c := lo + (hi-lo)*f
-		return c + (lo-c)*factor, c + (hi-c)*factor
+	if reverse {
+		fraction = 1 - fraction
 	}
+	lo, hi := axis.View.Min, axis.View.Max
+	c := lo + (hi-lo)*fraction
+	lo, hi = c+(lo-c)*factor, c+(hi-c)*factor
+	z := traceScientificStyle.zoom
 	if spec {
-		lo, hi := zoom(d.frequency.Min, d.frequency.Max, (float64(x)-r.l)/max(1, r.width()))
-		if hi > max(0, lo) {
-			z.specX = displaycore.Range{Min: max(0, lo), Max: hi}
+		r := displaycore.Range{Min: max(0, lo), Max: hi}
+		if r.Valid() {
+			z.specX = r
 		}
 	} else {
-		lo, hi := zoom(d.time.Min, d.time.Max, (float64(y)-r.t)/max(1, r.height()))
-		if hi > lo && hi-lo >= 1 {
-			z.waveY = displaycore.Range{Min: lo / 1e6, Max: hi / 1e6}
+		r := displaycore.Range{Min: lo, Max: hi}
+		if r.Valid() && hi-lo >= 1e-6 {
+			z.waveY = r
 		}
 	}
-	pInvalidateRect.Call(h, 0, 0)
+	traceScientificCommitViewport(h, z)
 	return true
 }

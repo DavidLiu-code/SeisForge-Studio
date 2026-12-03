@@ -36,6 +36,7 @@ type profileCompareControls struct {
 	owner, tabs, slider     uintptr
 	opacityLabel            uintptr
 	modeLabel               uintptr
+	tabSet                  int
 }
 
 var profileModes = profileCompareControls{previous: 1, opacity: 50, displacement: .5}
@@ -93,7 +94,7 @@ func profileCompareApplyModeValue(mode int) {
 }
 
 func profileCompareSameSpotRequested() bool {
-	return profileModes.mode != profileParallel && compareWorkspaceActive && compareActiveB() && (compareMode == 0 || compareMode == 1)
+	return !attributeViewIsOpen() && profileModes.mode != profileParallel && compareWorkspaceActive && compareActiveB() && (compareMode == 0 || compareMode == 1)
 }
 
 // The standard side-by-side Compare also needs the exact common sample grid
@@ -113,6 +114,12 @@ func profileCompareParallelClockNeeded() bool {
 
 func profileCompareCompositeFrame() *viewFilterSnapshot {
 	if !profileCompareSameSpotRequested() {
+		return nil
+	}
+	if profilePhysicalActive() {
+		if profileFixedOverlay() {
+			return profileCanvas.frame
+		}
 		return nil
 	}
 	if f := committedViewFilter(); f != nil && f.profileReady {
@@ -175,7 +182,9 @@ func profileCompareSetMode(mode profileCompareMode) {
 	}
 	profileCompareCompositeCancel(compareHwnd)
 	profileModes.mode = mode
-	if profileCompareSameSpotRequested() && profileCompareCompositeFrame() == nil {
+	if profilePhysicalActive() {
+		profileEnsurePhysicalCanvas()
+	} else if profileCompareSameSpotRequested() && profileCompareCompositeFrame() == nil {
 		if current := committedViewFilter(); current != nil && current.profileReason != "" {
 			setText(cc.status, "保留并排查看："+current.profileReason)
 		} else {
@@ -221,7 +230,9 @@ func profileCompareSelectSide(side int) {
 }
 
 func profileCompareCompositeShortcut(h, key uintptr) bool {
-	if h != compareHwnd || !profileCompareSameSpotRequested() || profileModes.mode != profileFlip {
+	r := attributeCurrentResult()
+	attr := attributeViewIsOpen() && attributeCompareFlips(r, attributeView.form)
+	if h != compareHwnd || !attr && (!profileCompareSameSpotRequested() || profileModes.mode != profileFlip) {
 		return false
 	}
 	ctrl, _, _ := poststackGetKeyState.Call(0x11)
@@ -229,11 +240,15 @@ func profileCompareCompositeShortcut(h, key uintptr) bool {
 	if ctrl&0x8000 == 0 || alt&0x8000 != 0 {
 		return false
 	}
+	selectSide, previous := profileCompareSelectSide, profileModes.previous
+	if attr {
+		selectSide, previous = attributeCompareSelectSide, attributeView.previous
+	}
 	switch key {
 	case '1', '2', '3':
-		profileCompareSelectSide(int(key - '1'))
+		selectSide(int(key - '1'))
 	case 9: // Ctrl+Tab returns to the last comparison identity.
-		profileCompareSelectSide(profileModes.previous)
+		selectSide(previous)
 	default:
 		return false
 	}
@@ -241,7 +256,8 @@ func profileCompareCompositeShortcut(h, key uintptr) bool {
 }
 
 func translateProfileCompareTabShortcut(target, key uintptr) bool {
-	return target != 0 && target == profileModes.tabs && profileCompareCompositeShortcut(compareHwnd, key)
+	return target != 0 && (target == profileModes.tabs || profileFixedScrollbarChild(compareHwnd, target)) &&
+		profileCompareCompositeShortcut(compareHwnd, key)
 }
 
 func showProfileCompareCompositeMenu(owner, control, lp uintptr) bool {
@@ -270,28 +286,88 @@ func showProfileCompareCompositeMenu(owner, control, lp uintptr) bool {
 		}
 		displayAppendMenu.Call(menu, flags, uintptr(id), uintptr(unsafe.Pointer(u16(title))))
 	}
-	add(11, "并排 A／B", profileModes.mode == profileParallel && !compareShowDiff, false)
-	add(12, "三联 A／B／C", profileModes.mode == profileParallel && compareShowDiff, !compareHasB())
-	displayAppendMenu.Call(menu, 0x800, 0, 0)
-	for i, title := range []string{"同位翻看 A／B／C", "卷帘 · 拖动分界线", "透明叠加 · 0–100%", "A 波形叠 B 变密度"} {
-		mode := profileFlip + profileCompareMode(i)
-		add(int(mode)+1, title, mode == profileModes.mode, false)
+	isAttr := attributeViewIsOpen()
+	r := attributeCurrentResult()
+	add(17, "地震对比 A／B", !isAttr, compareAPath == "")
+	add(14, "属性对比 · 地震与属性", isAttr, compareAPath == "" || compareMode == 2)
+	add(15, "属性提取与结果选择…", false, compareAPath == "" || compareMode == 2)
+	if choices := attributeResultChoices(); compareMode != 2 && len(choices) > 0 {
+		if results, _, _ := displayCreatePopup.Call(); results != 0 {
+			for i, title := range choices {
+				flags := uintptr(0)
+				if isAttr && i == attributeWorkspace.index {
+					flags = 8
+				}
+				displayAppendMenu.Call(results, flags, uintptr(100+i), uintptr(unsafe.Pointer(u16(title))))
+			}
+			displayAppendMenu.Call(menu, 0x10, results, uintptr(unsafe.Pointer(u16("选择属性结果"))))
+		}
 	}
-	if profileModes.mode == profileFlip {
+	displayAppendMenu.Call(menu, 0x800, 0, 0)
+	if isAttr && r != nil {
+		for i, title := range attributeViewForms(r) {
+			add(30+i, title, i == attributeView.form, r.Paired && (i == 3 || i == attributePairedTriple) && r.DeltaReason != "")
+		}
+		if attributeCompareFlips(r, attributeView.form) {
+			add(10, "切回上一幅\tCtrl+Tab", false, false)
+		}
+	} else {
+		add(11, "双联 A／B", profileModes.mode == profileParallel && !compareShowDiff, false)
+		add(12, "三联 A／B／C", profileModes.mode == profileParallel && compareShowDiff, !compareHasB())
+		for i, title := range []string{"选项卡／同位翻看 A／B／C", "卷帘 · 拖动分界线", "透明叠加 · 0–100%", "A 波形叠 B 变密度"} {
+			mode := profileFlip + profileCompareMode(i)
+			add(int(mode)+1, title, mode == profileModes.mode, false)
+		}
+		if profileModes.mode == profileFlip {
+			add(10, "切回上一幅\tCtrl+Tab", false, false)
+		}
+	}
+	if profileFixedLinkMenuAvailable(owner) {
 		displayAppendMenu.Call(menu, 0x800, 0, 0)
-		add(10, "切回上一幅\tCtrl+Tab", false, false)
+		add(13, "联动位置（固定比例）", profileFixedLink(owner), false)
+	}
+	if attributeViewIsOpen() && !profilePhysicalActive() {
+		add(16, "联动位置（属性）", attributeFitLink(), false)
 	}
 	command, _, _ := displayTrackPopup.Call(menu, 0x0102, uintptr(pt.X), uintptr(pt.Y), 0, owner, 0)
 	switch {
+	case command == 14:
+		if attributeCurrentResult() == nil {
+			showAttributeDialog(owner)
+		} else {
+			attributeSetViewOpen(true)
+		}
+	case command == 15:
+		showAttributeDialog(owner)
+	case command == 17:
+		attributeSetViewOpen(false)
+		if !compareWorkspaceActive {
+			setPoststackCompareWorkspace(true)
+		}
+	case command >= 100 && command < 124:
+		attributeSelectResult(int(command) - 100)
+	case command >= 30 && command <= 36:
+		attributeSetPresentation(int(command) - 30)
+	case command == 16:
+		attributeToggleFitLink()
+	case command == 13:
+		profileFixedSetLink(owner, !profileFixedLink(owner))
+		profileSyncFixedScrollbars()
 	case command == 11 || command == 12:
+		attributeSetViewOpen(false)
 		if compareAPath != "" && !compareWorkspaceActive {
 			setPoststackCompareWorkspace(true)
 		}
 		profileCompareSetMode(profileParallel)
 		profileCompareSetThirdPane(owner, command == 12)
 	case command == 10:
-		profileCompareSelectSide(profileModes.previous)
+		if isAttr {
+			attributeCompareSelectSide(attributeView.previous)
+		} else {
+			profileCompareSelectSide(profileModes.previous)
+		}
 	case command >= 2 && command <= 5:
+		attributeSetViewOpen(false)
 		profileCompareSetMode(profileCompareMode(command - 1))
 	}
 	return true
@@ -307,6 +383,9 @@ func profileCompareSetThirdPane(owner uintptr, show bool) {
 // Reuse the existing third chrome row. Width is reserved from the status text
 // only; changing the presentation never inserts a new row above the section.
 func profileCompareControlReserve(w int) int {
+	if n := attributeViewControlReserve(w); n > 0 {
+		return n
+	}
 	if profileCompareCompositeFrame() == nil && !profileCompareWaitingForViewport() {
 		return 0
 	}
@@ -325,10 +404,17 @@ func profileCompareLayoutControls() {
 	if owner == 0 {
 		return
 	}
+	attributeRefreshViewControls()
+	r := attributeCurrentResult()
+	isAttr := attributeViewIsOpen()
+	flip := isAttr && attributeCompareFlips(r, attributeView.form)
+	blend := isAttr && attributeCompareAlpha(r)
+	wipe := isAttr && attributeCompareWipe(r)
 	ready := profileCompareCompositeFrame() != nil || profileCompareWaitingForViewport()
-	if ready && profileModes.owner != owner {
+	if (ready || flip || blend || wipe) && profileModes.owner != owner {
 		profileModes.owner = owner
 		profileModes.tabs = createCtrl(owner, "SysTabControl32", "", WS_CHILD|WS_TABSTOP|poststackToolbarClipSiblings, 0, 0, 1, 1, profileCompareTabsID)
+		profileModes.tabSet = 0
 		for i, label := range []string{"A · 输入", "B · 对比", "C · 残差 A−B"} {
 			t := TCITEM{Mask: TCIF_TEXT, PszText: u16(label)}
 			pSendMessageW.Call(profileModes.tabs, TCM_INSERTITEMW, uintptr(i), uintptr(unsafe.Pointer(&t)))
@@ -346,6 +432,32 @@ func profileCompareLayoutControls() {
 		profileRaster.frame, profileRaster.blend, profileRaster.wiggle = nil, nil, nil
 		profileRaster.layers = [3][]byte{}
 	}
+	if !isAttr {
+		flip, blend, wipe = ready && profileModes.mode == profileFlip, ready && profileModes.mode == profileBlend, ready && profileModes.mode == profileWipe
+	}
+	if flip {
+		tabSet, side := 0, profileModes.side
+		if isAttr {
+			tabSet, side = 1, attributeView.side
+			if r.Paired {
+				tabSet = 2
+			}
+		}
+		if tabSet != profileModes.tabSet {
+			labels := [3][3]string{{"A · 输入", "B · 对比", "C · 残差 A−B"}, {"A · 输入", "B · 属性", "C · 融合"}, {"A · 属性", "B · 属性", "C · 属性差"}}
+			for i, label := range labels[tabSet] {
+				t := TCITEM{Mask: TCIF_TEXT, PszText: u16(label)}
+				pSendMessageW.Call(profileModes.tabs, TCM_FIRST+61, uintptr(i), uintptr(unsafe.Pointer(&t)))
+			}
+			profileModes.tabSet = tabSet
+		}
+		pSendMessageW.Call(profileModes.tabs, TCM_FIRST+12, uintptr(side), 0)
+	}
+	value, description := profileModes.opacity, "B"
+	if isAttr {
+		value, description = attributeView.opacity, "属性"
+	}
+	pSendMessageW.Call(profileModes.slider, TBM_SETPOS, 1, uintptr(value))
 	cw, _ := clientSize(owner)
 	reserve := profileCompareControlReserve(cw)
 	x, width := cw-reserve, max(0, reserve-10)
@@ -357,17 +469,19 @@ func profileCompareLayoutControls() {
 		show bool
 		x, w int
 	}{
-		{profileModes.tabs, ready && profileModes.mode == profileFlip, x, width},
-		{profileModes.slider, ready && profileModes.mode == profileBlend, x + blendLabelW, width - blendLabelW},
-		{profileModes.opacityLabel, ready && profileModes.mode == profileBlend, x, blendLabelW},
-		{profileModes.modeLabel, ready && (profileModes.mode == profileWipe || profileModes.mode == profileWiggle), x, width},
+		{profileModes.tabs, flip, x, width},
+		{profileModes.slider, blend && !flip, x + blendLabelW, width - blendLabelW},
+		{profileModes.opacityLabel, blend && !flip, x, blendLabelW},
+		{profileModes.modeLabel, wipe || ready && profileModes.mode == profileWiggle, x, width},
 	}
-	if profileModes.mode == profileWipe {
+	if wipe && isAttr {
+		setText(profileModes.modeLabel, "卷帘：输入左／属性右，拖动分界线")
+	} else if wipe {
 		setText(profileModes.modeLabel, "卷帘：A 左／B 右，拖动图内分界线")
 	} else if profileModes.mode == profileWiggle {
 		setText(profileModes.modeLabel, "A 正／负极性波形 · B 变密度")
 	}
-	setText(profileModes.opacityLabel, fmt.Sprintf("B 叠加 %d%%", profileModes.opacity))
+	setText(profileModes.opacityLabel, fmt.Sprintf("%s %d%%", description, value))
 	for _, b := range buttons {
 		show := uintptr(SW_HIDE)
 		if b.show && b.w > 0 {
@@ -375,9 +489,6 @@ func profileCompareLayoutControls() {
 			pMoveWindow.Call(b.h, uintptr(b.x), 67, uintptr(b.w), 24, 0)
 		}
 		pShowWindow.Call(b.h, show)
-	}
-	if profileModes.mode == profileFlip {
-		pSendMessageW.Call(profileModes.tabs, TCM_FIRST+12, uintptr(profileModes.side), 0)
 	}
 	layoutCompareStatusProgress()
 }
@@ -391,15 +502,31 @@ func profileCompareTabNotify(lp uintptr) bool {
 		return false
 	}
 	side, _, _ := pSendMessageW.Call(profileModes.tabs, TCM_GETCURSEL, 0, 0)
-	profileCompareSelectSide(int(side))
+	if attributeViewIsOpen() {
+		attributeCompareSelectSide(int(side))
+	} else {
+		profileCompareSelectSide(int(side))
+	}
 	return true
 }
 
 func profileCompareOpacityScroll(slider uintptr) bool {
-	if slider == 0 || slider != profileModes.slider || profileModes.mode != profileBlend {
+	if slider == 0 || slider != profileModes.slider {
 		return false
 	}
 	value, _, _ := pSendMessageW.Call(slider, TBM_GETPOS, 0, 0)
+	if attributeViewIsOpen() {
+		if !attributeCompareAlpha(attributeCurrentResult()) {
+			return false
+		}
+		attributeView.opacity = clampInt(int(value), 0, 100)
+		setText(profileModes.opacityLabel, fmt.Sprintf("属性 %d%%", attributeView.opacity))
+		invalidateCompareBase()
+		return true
+	}
+	if profileModes.mode != profileBlend {
+		return false
+	}
 	profileModes.opacity = clampInt(int(value), 0, 100)
 	setText(profileModes.opacityLabel, fmt.Sprintf("B 叠加 %d%%", profileModes.opacity))
 	invalidateCompareBase()
@@ -476,6 +603,18 @@ func profileCompareLayouts() [3]displayPlotLayout {
 }
 
 func profileCompareVisiblePanels() []int {
+	if attributeViewIsOpen() && compareMode != 2 {
+		return attributeViewPanels()
+	}
+	if profilePhysicalActive() && profileCanvas.frame != nil {
+		if profileFixedOverlay() {
+			if profileModes.mode == profileFlip {
+				return []int{profileModes.side}
+			}
+			return []int{0}
+		}
+		return []int{0, 1, 2}[:comparePanelCount()]
+	}
 	if profileCompareWaitingForViewport() {
 		return nil
 	}
@@ -489,6 +628,20 @@ func profileCompareVisiblePanels() []int {
 }
 
 func profileComparePanelAtPixel(x, y int) int {
+	if attributeViewIsOpen() && compareMode != 2 {
+		return attributeViewPanelAt(x, y)
+	}
+	if profilePhysicalActive() && profileCanvas.frame != nil {
+		for _, panel := range profileCompareVisiblePanels() {
+			if p, ok := profileCanvasPlotAt(panel); ok && comparePointInRect(x, y, p.plot) {
+				if profileFixedOverlay() && (profileModes.mode == profileWiggle || profileModes.mode == profileWipe && x >= profileCompareDividerX(p.plot)) {
+					return 1
+				}
+				return panel
+			}
+		}
+		return -1
+	}
 	if profileCompareCompositeFrame() != nil {
 		r := profileCompareLayouts()[0].Plot
 		if !comparePointInRect(x, y, r) {
@@ -592,10 +745,10 @@ func profileCompareDividerX(r RECT) int {
 }
 
 func profileCompareCompositePointer(h uintptr, msg uint32, x, y int) bool {
-	if profileModes.mode != profileWipe || profileCompareCompositeFrame() == nil || h != compareHwnd {
+	r, ok := profileCompareWipeRect()
+	if !ok || h != compareHwnd {
 		return false
 	}
-	r := profileCompareLayouts()[0].Plot
 	if msg == WM_LBUTTONDOWN {
 		if compareTool != poststackToolIdle || !comparePointInRect(x, y, r) || absInt(x-profileCompareDividerX(r)) > displayPixelDIP(10, displayDPI(h)) {
 			return false
@@ -631,19 +784,32 @@ func profileCompareCompositeCancel(h uintptr) bool {
 }
 
 func profileCompareWipeCursor(h uintptr) bool {
-	if profileModes.mode != profileWipe || profileCompareCompositeFrame() == nil || compareTool != poststackToolIdle {
+	r, ok := profileCompareWipeRect()
+	if !ok || compareTool != poststackToolIdle {
 		return false
 	}
 	var pt POINT
 	pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	pScreenToClient.Call(h, uintptr(unsafe.Pointer(&pt)))
-	r := profileCompareLayouts()[0].Plot
 	if !profileModes.wipeDragging && (!comparePointInRect(int(pt.X), int(pt.Y), r) || absInt(int(pt.X)-profileCompareDividerX(r)) > displayPixelDIP(10, displayDPI(h))) {
 		return false
 	}
 	cursor, _, _ := pLoadCursorW.Call(0, IDC_SIZEWE)
 	pSetCursor.Call(cursor)
 	return true
+}
+
+func profileCompareWipeRect() (RECT, bool) {
+	if attributeViewIsOpen() {
+		if !attributeCompareWipe(attributeCurrentResult()) {
+			return RECT{}, false
+		}
+		return attributeViewRect(0)
+	}
+	if profileModes.mode == profileWipe && profileCompareCompositeFrame() != nil {
+		return profileCompareLayouts()[0].Plot, true
+	}
+	return RECT{}, false
 }
 
 func profileCompareSkins() profileSkins {

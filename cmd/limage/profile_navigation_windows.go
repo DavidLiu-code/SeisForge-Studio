@@ -278,13 +278,16 @@ func profileSnapshotZoom(p profileProjection, axes profileZoomAxes, x, y, factor
 }
 
 func profileBoxRect(panel int) RECT {
-	if compareMode == 2 {
+	if compareMode == 2 || attributeViewIsOpen() {
 		return compareZoomRectForPanel(panel)
 	}
 	return comparePanelRect(panel)
 }
 
 func profileGestureReverse(panel int) (bool, bool) {
+	if attributeViewIsOpen() {
+		return seismicCompareReverse(0)
+	}
 	if profileCompareCompositeFrame() != nil {
 		return seismicCompareReverse(0)
 	}
@@ -309,7 +312,7 @@ func profileBoxSnapshot(p profileProjection, axes profileZoomAxes, x0, x1, y0, y
 }
 
 func profileWheelZoom(owner, wParam, lParam uintptr) bool {
-	if profileDragging != nil || compareAnnotDragging || compareZoomDragging || profileModes.wipeDragging || compareMode == 2 {
+	if profileDragging != nil || annotationGestureActive() || compareZoomDragging || profileModes.wipeDragging || compareMode == 2 {
 		return false
 	}
 	delta := int16(wParam >> 16)

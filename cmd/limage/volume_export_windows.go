@@ -3,15 +3,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"unsafe"
-
-	"github.com/DavidLiu-code/SeisForge-Studio/internal/segy"
 )
 
 const (
@@ -33,23 +33,28 @@ type volumeExportControls struct {
 	a, b, d            uintptr
 	il0, il1, xl0, xl1 uintptr
 	t0, t1             uintptr
-	ok, cancel         uintptr
+	ok, cancel, note   uintptr
 }
 
-type volumeExportResult struct {
-	path    string
-	kind    string
-	traces  int
-	samples int
-	err     error
+type volumeExportJob struct {
+	id            uintptr
+	dialog, owner uintptr
+	ctx           context.Context
+	cancel        context.CancelFunc
+	events        chan volumeExportEvent
 }
 
-type volumeCoordKey struct{ il, xl int32 }
+type volumeExportEvent struct {
+	plan volumeRangeExportPlan
+	path string // nonempty only after the write stage
+	err  error
+}
 
 var (
-	volumeExportHwnd     uintptr
-	vex                  volumeExportControls
-	volumeExportResultCh = make(chan volumeExportResult, 1)
+	volumeExportHwnd uintptr
+	vex              volumeExportControls
+	volumeExportID   uintptr
+	volumeExportTask *volumeExportJob
 )
 
 func volumeExportKind() int {
@@ -63,17 +68,15 @@ func volumeExportKind() int {
 }
 
 func volumeExportScene(kind int) (volumeSceneState, bool) {
+	side := 0
 	if kind == 1 {
-		if volumeScenes[1].valid {
-			return volumeScenes[1], true
-		}
-		return volumeSceneState{}, false
+		side = 1
 	}
-	if volumeScenes[0].valid {
-		return volumeScenes[0], true
-	}
-	if volumeF != nil {
+	if volumeActiveSide == side && volumeF != nil && volumeG != nil {
 		return captureVolumeSceneState(), true
+	}
+	if volumeScenes[side].valid {
+		return volumeScenes[side], true
 	}
 	return volumeSceneState{}, false
 }
@@ -95,9 +98,9 @@ func setVolumeExportDefaults(kind int) {
 	if sm1 < sm0 || sm1 >= st.f.Info.SamplesPerTrace {
 		sm1 = st.f.Info.SamplesPerTrace - 1
 	}
-	dt := float64(st.f.Info.SampleIntervalUS) / 1000.0
-	setText(vex.t0, formatNumber(float64(sm0)*dt))
-	setText(vex.t1, formatNumber(float64(sm1)*dt))
+	setText(vex.t0, volumeExportTimeText(volumeSceneTimeUS(st, float64(sm0))/1000))
+	setText(vex.t1, volumeExportTimeText(volumeSceneTimeUS(st, float64(sm1))/1000))
+	setText(vex.note, "时间为绝对毫秒，含首尾；导出按实际采样位置裁切。")
 }
 
 func showVolumeExportDialog() {
@@ -149,12 +152,12 @@ func createVolumeExportUI() {
 	vex.xl0 = createCtrl(volumeExportHwnd, "EDIT", "", WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL, 136, 133, 92, 22, IDVX_XL0)
 	createLabel(volumeExportHwnd, "终止：", 254, 136, 48, 20)
 	vex.xl1 = createCtrl(volumeExportHwnd, "EDIT", "", WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL, 306, 133, 94, 22, IDVX_XL1)
-	createLabel(volumeExportHwnd, "Time 起始：", 28, 170, 104, 20)
+	createLabel(volumeExportHwnd, "绝对时间起始：", 28, 170, 104, 20)
 	vex.t0 = createCtrl(volumeExportHwnd, "EDIT", "", WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL, 136, 167, 92, 22, IDVX_T0)
 	createLabel(volumeExportHwnd, "ms", 232, 170, 20, 20)
 	createLabel(volumeExportHwnd, "终止：", 254, 170, 48, 20)
 	vex.t1 = createCtrl(volumeExportHwnd, "EDIT", "", WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL, 306, 167, 94, 22, IDVX_T1)
-	createLabel(volumeExportHwnd, "默认填入当前 3D 数据可用范围，可直接修改为子体范围。", 28, 199, 416, 20)
+	vex.note = createCtrl(volumeExportHwnd, "STATIC", "", WS_CHILD|WS_VISIBLE, 28, 194, 416, 37, 0)
 
 	vex.ok = createCtrl(volumeExportHwnd, "BUTTON", "导出...", WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_DEFPUSHBUTTON, 142, 242, 88, 28, IDVX_OK)
 	vex.cancel = createCtrl(volumeExportHwnd, "BUTTON", "取消", WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON, 268, 242, 88, 28, IDVX_CANCEL)
@@ -251,89 +254,8 @@ func handleVolumeExportNumpadKey(h, key, lParam uintptr) bool {
 	return true
 }
 
-func tracesInVolumeRange(g *segy.GeometryIndex, il0, il1, xl0, xl1 int32) []int64 {
-	if g == nil {
-		return nil
-	}
-	if il0 > il1 {
-		il0, il1 = il1, il0
-	}
-	if xl0 > xl1 {
-		xl0, xl1 = xl1, xl0
-	}
-	out := make([]int64, 0, len(g.TraceNumbers))
-	n := len(g.TraceNumbers)
-	if len(g.RowOfTrace) < n {
-		n = len(g.RowOfTrace)
-	}
-	if len(g.ColOfTrace) < n {
-		n = len(g.ColOfTrace)
-	}
-	for i := 0; i < n; i++ {
-		r, c := int(g.RowOfTrace[i]), int(g.ColOfTrace[i])
-		if r < 0 || r >= len(g.InlineValues) || c < 0 || c >= len(g.CrosslineValues) {
-			continue
-		}
-		il, xl := g.InlineValues[r], g.CrosslineValues[c]
-		if il >= il0 && il <= il1 && xl >= xl0 && xl <= xl1 {
-			out = append(out, g.TraceNumbers[i])
-		}
-	}
-	return out
-}
-
-func tracePairsInVolumeRange(a, b *segy.GeometryIndex, il0, il1, xl0, xl1 int32) ([]int64, []int64) {
-	if a == nil || b == nil {
-		return nil, nil
-	}
-	if il0 > il1 {
-		il0, il1 = il1, il0
-	}
-	if xl0 > xl1 {
-		xl0, xl1 = xl1, xl0
-	}
-	mb := make(map[volumeCoordKey]int64, len(b.TraceNumbers))
-	nb := len(b.TraceNumbers)
-	if len(b.RowOfTrace) < nb {
-		nb = len(b.RowOfTrace)
-	}
-	if len(b.ColOfTrace) < nb {
-		nb = len(b.ColOfTrace)
-	}
-	for i := 0; i < nb; i++ {
-		r, c := int(b.RowOfTrace[i]), int(b.ColOfTrace[i])
-		if r < 0 || r >= len(b.InlineValues) || c < 0 || c >= len(b.CrosslineValues) {
-			continue
-		}
-		k := volumeCoordKey{b.InlineValues[r], b.CrosslineValues[c]}
-		if _, ok := mb[k]; !ok {
-			mb[k] = b.TraceNumbers[i]
-		}
-	}
-	pa := make([]int64, 0)
-	pb := make([]int64, 0)
-	na := len(a.TraceNumbers)
-	if len(a.RowOfTrace) < na {
-		na = len(a.RowOfTrace)
-	}
-	if len(a.ColOfTrace) < na {
-		na = len(a.ColOfTrace)
-	}
-	for i := 0; i < na; i++ {
-		r, c := int(a.RowOfTrace[i]), int(a.ColOfTrace[i])
-		if r < 0 || r >= len(a.InlineValues) || c < 0 || c >= len(a.CrosslineValues) {
-			continue
-		}
-		il, xl := a.InlineValues[r], a.CrosslineValues[c]
-		if il < il0 || il > il1 || xl < xl0 || xl > xl1 {
-			continue
-		}
-		if tr, ok := mb[volumeCoordKey{il, xl}]; ok {
-			pa = append(pa, a.TraceNumbers[i])
-			pb = append(pb, tr)
-		}
-	}
-	return pa, pb
+func volumeExportTimeText(ms float64) string {
+	return strconv.FormatFloat(ms, 'f', -1, 64)
 }
 
 func defaultVolumeExportName(src, kind string, il0, il1, xl0, xl1 int32, t0, t1 float64) string {
@@ -341,16 +263,47 @@ func defaultVolumeExportName(src, kind string, il0, il1, xl0, xl1 int32, t0, t1 
 	if base == "" {
 		base = "SeisForgeStudio"
 	}
-	kp := kind
-	if kind == "差" {
-		kp = "A-B"
+	return fmt.Sprintf("%s_%s_IL%d-%d_XL%d-%d_T%s-%sms.sgy", base, kind, il0, il1, xl0, xl1, volumeExportTimeText(t0), volumeExportTimeText(t1))
+}
+
+func volumeExportSetWorking(working bool, note string) {
+	if volumeExportHwnd == 0 {
+		return
 	}
-	return fmt.Sprintf("%s_%s_IL%d-%d_XL%d-%d_T%.0f-%.0fms.sgy", base, kp, il0, il1, xl0, xl1, t0, t1)
+	var enabled uintptr = 1
+	if working {
+		enabled = 0
+	}
+	for _, h := range []uintptr{vex.a, vex.il0, vex.il1, vex.xl0, vex.xl1, vex.t0, vex.t1, vex.ok} {
+		pEnableWindow.Call(h, enabled)
+	}
+	updateVolumeExportAvailability()
+	if working {
+		setText(vex.cancel, "取消任务")
+	} else {
+		setText(vex.cancel, "关闭")
+	}
+	setText(vex.note, note)
+}
+
+func updateVolumeExportAvailability() {
+	if volumeExportHwnd == 0 {
+		return
+	}
+	var enabled uintptr
+	if volumeExportTask == nil && volumeScenes[1].valid {
+		enabled = 1
+	}
+	pEnableWindow.Call(vex.b, enabled)
+	pEnableWindow.Call(vex.d, enabled)
 }
 
 func startVolumeRangeExport() {
-	kindN := volumeExportKind()
-	st, ok := volumeExportScene(kindN)
+	if volumeExportTask != nil {
+		return
+	}
+	kind := volumeExportKind()
+	st, ok := volumeExportScene(kind)
 	if !ok || st.f == nil || st.g == nil {
 		message(volumeExportHwnd, "导出三维范围", "所选数据不可用。", MB_OK|MB_ICONERROR)
 		return
@@ -361,122 +314,142 @@ func startVolumeRangeExport() {
 	xl1, e3 := parseIntCtrl(vex.xl1)
 	t0, e4 := parseFloatCtrl(vex.t0)
 	t1, e5 := parseFloatCtrl(vex.t1)
-	if e0 != nil || e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil {
-		message(volumeExportHwnd, "导出三维范围", "请输入有效的 IL / XL / Time 数值。", MB_OK|MB_ICONERROR)
+	if e0 != nil || e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || math.IsNaN(t0) || math.IsNaN(t1) || math.IsInf(t0, 0) || math.IsInf(t1, 0) || t0 > t1 {
+		message(volumeExportHwnd, "导出三维范围", "请输入有效的 IL / XL 和绝对时间（ms），时间起始不得大于终止。", MB_OK|MB_ICONERROR)
 		return
 	}
-	if il0 > il1 {
-		il0, il1 = il1, il0
-	}
-	if xl0 > xl1 {
-		xl0, xl1 = xl1, xl0
-	}
-	if t0 > t1 {
-		t0, t1 = t1, t0
-	}
+	il0, il1 = min(il0, il1), max(il0, il1)
+	xl0, xl1 = min(xl0, xl1), max(xl0, xl1)
 	bnd := st.g.Bounds()
 	if il0 < bnd.InlineMin || il1 > bnd.InlineMax || xl0 < bnd.CrosslineMin || xl1 > bnd.CrosslineMax {
 		message(volumeExportHwnd, "导出三维范围", fmt.Sprintf("范围超出当前数据：IL %d..%d，XL %d..%d。", bnd.InlineMin, bnd.InlineMax, bnd.CrosslineMin, bnd.CrosslineMax), MB_OK|MB_ICONERROR)
 		return
 	}
-	dt := float64(st.f.Info.SampleIntervalUS) / 1000.0
-	sm0 := clampInt(int(math.Round(t0/dt)), 0, st.f.Info.SamplesPerTrace-1)
-	sm1 := clampInt(int(math.Round(t1/dt)), 0, st.f.Info.SamplesPerTrace-1)
-	if sm0 > sm1 {
-		sm0, sm1 = sm1, sm0
-	}
-	kind := "A"
-	srcA := volumeScenes[0].path
-	srcB := ""
-	var ta, tb []int64
-	if kindN == 1 {
-		kind = "B"
-		srcA = volumeScenes[1].path
-		ta = tracesInVolumeRange(st.g, il0, il1, xl0, xl1)
-	} else if kindN == 2 {
-		kind = "差"
-		if !volumeScenes[0].valid || !volumeScenes[1].valid {
-			message(volumeExportHwnd, "导出三维范围", "A/B 数据不完整。", MB_OK|MB_ICONERROR)
-			return
+	q := volumeRangeExportRequest{kind: kind, il0: il0, il1: il1, xl0: xl0, xl1: xl1, t0: t0, t1: t1}
+	for side := range q.sources {
+		if scene, exists := volumeExportScene(side); exists && scene.f != nil {
+			identity, err := scene.f.SourceFileInfo()
+			if err != nil {
+				message(volumeExportHwnd, "导出三维范围", err.Error(), MB_OK|MB_ICONERROR)
+				return
+			}
+			q.sources[side] = volumeRangeExportSource{path: scene.path, geometry: scene.g, identity: identity}
 		}
-		if volumeScenes[0].f.Info.SampleIntervalUS != volumeScenes[1].f.Info.SampleIntervalUS {
-			message(volumeExportHwnd, "导出三维范围", "A-B 输出要求相同采样率。", MB_OK|MB_ICONERROR)
-			return
-		}
-		srcA = volumeScenes[0].path
-		srcB = volumeScenes[1].path
-		ta, tb = tracePairsInVolumeRange(volumeScenes[0].g, volumeScenes[1].g, il0, il1, xl0, xl1)
-	} else {
-		ta = tracesInVolumeRange(st.g, il0, il1, xl0, xl1)
 	}
-	if len(ta) == 0 {
-		message(volumeExportHwnd, "导出三维范围", "所选范围内没有可输出 traces。", MB_OK|MB_ICONERROR)
+	ctx, cancel := context.WithCancel(context.Background())
+	volumeExportID++
+	job := &volumeExportJob{id: volumeExportID, dialog: volumeExportHwnd, owner: volumeHwnd, ctx: ctx, cancel: cancel, events: make(chan volumeExportEvent, 1)}
+	volumeExportTask = job
+	volumeExportSetWorking(true, "正在逐道核对真实时间和几何配对…")
+	go func() {
+		p, err := planVolumeRangeExport(job.ctx, q)
+		job.post(volumeExportEvent{plan: p, err: err})
+	}()
+}
+
+func (job *volumeExportJob) post(event volumeExportEvent) {
+	job.events <- event
+	pPostMessageW.Call(job.dialog, WM_VOLUME_EXPORT_DONE, job.id, 0)
+}
+
+func cancelVolumeRangeExport() {
+	if volumeExportTask != nil {
+		volumeExportTask.cancel()
+	}
+}
+
+func volumeExportSummary(plan volumeRangeExportPlan) string {
+	s := fmt.Sprintf("实际 %.9g–%.9g ms：%d 道 × %d 样点", float64(plan.t0)/1000, float64(plan.t1)/1000, len(plan.rows), plan.samples)
+	if plan.skippedGeometry != 0 || plan.skippedTime != 0 {
+		s += fmt.Sprintf("；缺配对 %d 道，无共同时间 %d 道", plan.skippedGeometry, plan.skippedTime)
+	}
+	return s
+}
+
+func finishVolumeExportJob(job *volumeExportJob, note string) {
+	if volumeExportTask != job {
 		return
 	}
-	name := defaultVolumeExportName(srcA, kind, il0, il1, xl0, xl1, t0, t1)
-	out := saveSegyDialog(volumeExportHwnd, name)
-	if out == "" {
+	volumeExportTask = nil
+	job.cancel()
+	volumeExportSetWorking(false, note)
+}
+
+func handleVolumeExportEvent(h, id uintptr) {
+	job := volumeExportTask
+	if job == nil || job.id != id || job.dialog != h || job.owner != volumeHwnd {
 		return
 	}
-	pDestroyWindow.Call(volumeExportHwnd)
-	setVolumeBusy(1)
-	updateVolumeStatusLine(fmt.Sprintf("正在导出 %s 子体：%d traces × %d samples ...", kind, len(ta), sm1-sm0+1))
-	go func(kind, path, pa, pb string, aTr, bTr []int64, s0, s1 int) {
+	var r volumeExportEvent
+	select {
+	case r = <-job.events:
+	default:
+		return
+	}
+	if (r.path == "" && job.ctx.Err() != nil) || errors.Is(r.err, context.Canceled) {
+		finishVolumeExportJob(job, "已取消导出；未发布新文件。")
+		return
+	}
+	if r.err != nil {
+		finishVolumeExportJob(job, "导出失败： "+r.err.Error())
+		message(h, "导出三维范围", r.err.Error(), MB_OK|MB_ICONERROR)
+		return
+	}
+	summary := volumeExportSummary(r.plan)
+	if r.path != "" {
+		finishVolumeExportJob(job, "导出完成 · "+summary)
+		updateVolumeStatusLine("导出完成 · " + summary)
+		message(h, "导出三维范围", "导出完成：\n"+summary+"\n\n"+r.path, MB_OK|MB_ICONINFORMATION)
+		return
+	}
+	setText(vex.note, summary)
+	kind := [...]string{"A", "B", "A-B"}[r.plan.request.kind]
+	source := r.plan.request.sources[r.plan.headerSide]
+	name := defaultVolumeExportName(source.path, kind, r.plan.il0, r.plan.il1, r.plan.xl0, r.plan.xl1, float64(r.plan.t0)/1000, float64(r.plan.t1)/1000)
+	path := saveSegyDialogWithOverwrite(h, name, false)
+	if volumeExportTask != job {
+		return
+	}
+	if job.ctx.Err() != nil || path == "" {
+		finishVolumeExportJob(job, "未写出文件 · "+summary)
+		return
+	}
+	replace, err := os.Lstat(path)
+	if err == nil {
+		for _, input := range r.plan.request.sources {
+			if input.identity != nil && os.SameFile(replace, input.identity) {
+				finishVolumeExportJob(job, "输出文件不能覆盖输入 A 或 B。")
+				message(h, "导出三维范围", "输出文件不能覆盖输入 A 或 B。", MB_OK|MB_ICONERROR)
+				return
+			}
+		}
+		if !replace.Mode().IsRegular() || askYesNoCancel(h, "替换已有文件", "替换此输出文件？\n\n"+path) != 6 {
+			finishVolumeExportJob(job, "未替换现有文件。")
+			return
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		finishVolumeExportJob(job, err.Error())
+		message(h, "导出三维范围", err.Error(), MB_OK|MB_ICONERROR)
+		return
+	}
+	if volumeExportTask != job || job.ctx.Err() != nil {
+		finishVolumeExportJob(job, "未写出文件。")
+		return
+	}
+	go func() {
 		last := -1
-		progress := func(done, total int) {
+		err := executeVolumeRangeExport(job.ctx, path, r.plan, replace, func(done, total int) {
 			if total <= 0 {
 				return
 			}
 			pct := done * 100 / total
 			if pct != last {
 				last = pct
-				if volumeHwnd != 0 {
-					pPostMessageW.Call(volumeHwnd, WM_VOLUME_EXPORT_PROGRESS, uintptr(pct), 0)
-				}
+				pPostMessageW.Call(job.dialog, WM_VOLUME_EXPORT_PROGRESS, job.id, uintptr(pct))
 			}
-		}
-		var err error
-		fa, ea := segy.Open(pa)
-		if ea != nil {
-			err = ea
-		} else {
-			defer fa.Close()
-			if kind == "B" {
-				err = fa.ExportSection(path, segy.SectionExportOptions{TraceIndices: aTr, SampleStart: s0, SampleEnd: s1, Progress: progress})
-			} else if kind == "差" {
-				fb, eb := segy.Open(pb)
-				if eb != nil {
-					err = eb
-				} else {
-					defer fb.Close()
-					err = segy.ExportDifferenceSection(path, fa, fb, aTr, bTr, s0, s1, progress)
-				}
-			} else {
-				err = fa.ExportSection(path, segy.SectionExportOptions{TraceIndices: aTr, SampleStart: s0, SampleEnd: s1, Progress: progress})
-			}
-		}
-		volumeExportResultCh <- volumeExportResult{path: path, kind: kind, traces: len(aTr), samples: s1 - s0 + 1, err: err}
-		if volumeHwnd != 0 {
-			pPostMessageW.Call(volumeHwnd, WM_VOLUME_EXPORT_DONE, 0, 0)
-		}
-	}(kind, out, srcA, srcB, append([]int64(nil), ta...), append([]int64(nil), tb...), sm0, sm1)
-}
-
-func handleVolumeExportDone() {
-	var r volumeExportResult
-	select {
-	case r = <-volumeExportResultCh:
-	default:
-		return
-	}
-	setVolumeBusy(-1)
-	if r.err != nil {
-		updateVolumeStatusLine("导出失败: " + r.err.Error())
-		message(volumeHwnd, "导出三维范围", r.err.Error(), MB_OK|MB_ICONERROR)
-		return
-	}
-	updateVolumeStatusLine(fmt.Sprintf("导出完成：%s | %d traces × %d samples", r.kind, r.traces, r.samples))
-	message(volumeHwnd, "导出三维范围", "导出完成：\n\n"+r.path, MB_OK|MB_ICONINFORMATION)
+		})
+		job.post(volumeExportEvent{plan: r.plan, path: path, err: err})
+	}()
 }
 
 func volumeExportWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
@@ -488,17 +461,32 @@ func volumeExportWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 		case IDVX_B:
 			setVolumeExportDefaults(1)
 		case IDVX_D:
-			setVolumeExportDefaults(0)
+			setVolumeExportDefaults(2)
 		case IDVX_OK:
 			startVolumeRangeExport()
 		case IDVX_CANCEL:
-			pDestroyWindow.Call(h)
+			if volumeExportTask != nil {
+				cancelVolumeRangeExport()
+				setText(vex.note, "正在取消，等待清理临时文件…")
+			} else {
+				pDestroyWindow.Call(h)
+			}
+		}
+		return 0
+	case WM_VOLUME_EXPORT_DONE:
+		handleVolumeExportEvent(h, wParam)
+		return 0
+	case WM_VOLUME_EXPORT_PROGRESS:
+		if task := volumeExportTask; task != nil && task.id == wParam && task.dialog == h && task.ctx.Err() == nil {
+			setText(vex.note, fmt.Sprintf("正在写出三维子体… %d%%；完成后回读校验。", int(lParam)))
 		}
 		return 0
 	case WM_CLOSE:
 		pDestroyWindow.Call(h)
 		return 0
 	case WM_DESTROY:
+		cancelVolumeRangeExport()
+		volumeExportTask = nil
 		volumeExportHwnd = 0
 		vex = volumeExportControls{}
 		return 0
@@ -506,5 +494,3 @@ func volumeExportWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 	r, _, _ := pDefWindowProcW.Call(h, uintptr(msg), wParam, lParam)
 	return r
 }
-
-var _ = syscall.NewCallback

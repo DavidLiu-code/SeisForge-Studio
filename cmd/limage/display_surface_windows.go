@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf16"
@@ -847,6 +848,7 @@ func displaySetColorbarVisible(owner uintptr, key, identity string, shown bool) 
 	if shown == e.legendShown {
 		return true
 	}
+	attributeRememberLegend(owner, key, shown)
 	e.legendShown = shown
 	if owner == compareHwnd {
 		invalidateCompareBase()
@@ -1577,11 +1579,21 @@ func displayDrawMeasuredCompareTitle(dc uintptr, layout displayPlotLayout) {
 	}
 	paint, done := displayMeasuredTextPainter(dc, f, false)
 	defer done()
-	width := f.Measure(layout.CompareTitle).Width
-	paint(layout.CompareTitle, (int(p.Left+p.Right)-width)/2, int(p.Top)-f.Height-displayPixelDIP(5, f.DPI))
+	top := int(p.Top) - f.Height - displayPixelDIP(attributePanelHeadingGapDIP, f.DPI)
+	labels := attributeLegendLines(layout.CompareTitle, int(p.Right-p.Left), f.Measure, 1)
+	if len(labels) == 0 {
+		return
+	}
+	label := labels[0]
+	width := f.Measure(label).Width
+	left := (int(p.Left+p.Right) - width) / 2
+	paint(label, left, top)
+	if label != strings.TrimSpace(layout.CompareTitle) {
+		addPoststackSceneTip(dc, RECT{Left: int32(left), Top: int32(top), Right: int32(left + width), Bottom: int32(top + f.Height)}, layout.CompareTitle)
+	}
 }
 
-func displayDrawMeasuredCompareAxes(dc uintptr, layout displayPlotLayout, x, y displaycore.Axis, position func(float64) float64) {
+func displayDrawMeasuredCompareAxes(dc uintptr, layout displayPlotLayout, x, y displaycore.Axis, position func(float64) float64, physicalY ...func(float64) float64) {
 	p := layout.Plot
 	if p.Right <= p.Left || p.Bottom <= p.Top {
 		return
@@ -1589,7 +1601,7 @@ func displayDrawMeasuredCompareAxes(dc uintptr, layout displayPlotLayout, x, y d
 	f := layout.Typography
 	gap := max(2, displayPixelDIP(5, f.XTick.DPI))
 	l, t, r, b := int(p.Left), int(p.Top), int(p.Right)-1, int(p.Bottom)-1
-	if x.BaseUnit == "m" {
+	if x.BaseUnit == "m" && len(physicalY) == 0 {
 		position = nil
 	}
 	xpixel := func(value float64) int {
@@ -1606,6 +1618,13 @@ func displayDrawMeasuredCompareAxes(dc uintptr, layout displayPlotLayout, x, y d
 		return l + int(math.Round(frac*float64(r-l)))
 	}
 	ypixel := func(value float64) int {
+		if len(physicalY) > 0 && physicalY[0] != nil {
+			fraction := physicalY[0](value)
+			if y.Reverse {
+				fraction = 1 - fraction
+			}
+			return t + int(math.Round(fraction*float64(b-t)))
+		}
 		if y.Down {
 			return y.Pixel(value, t, b)
 		}
@@ -1662,8 +1681,14 @@ func displayDrawMeasuredCompareAxes(dc uintptr, layout displayPlotLayout, x, y d
 			}
 		}
 		right := l - length
+		titleLeft := 0
 		if !y.HideLabels {
 			right -= displayPixelDIP(displayCompareYLabelGapDIP, f.YTick.DPI)
+		}
+		if layout.AttributeDecorations {
+			yp, titleLeft = attributeYAxisDecoration(layout, y, yp, right)
+		}
+		if !y.HideLabels {
 			shown := displayEqualTickLabelVisibility(yp.Ticks, ypixel, func(string) int { return f.YTick.Height }, gap)
 			paint, done := displayMeasuredTextPainter(dc, f.YTick, false)
 			for i, tick := range yp.Ticks {
@@ -1678,8 +1703,49 @@ func displayDrawMeasuredCompareAxes(dc uintptr, layout displayPlotLayout, x, y d
 		if !y.HideTitle {
 			title := displayAxisTitle(y)
 			paint, done := displayMeasuredTextPainter(dc, f.YTitle, true)
-			paint(title, right-gap-f.YTitle.Height, (t+b-f.YTitle.Measure(title).Width)/2)
+			if !layout.AttributeDecorations {
+				titleLeft = right - gap - f.YTitle.Height
+			}
+			paint(title, titleLeft, (t+b-f.YTitle.Measure(title).Width)/2)
 			done()
+		}
+	}
+}
+
+func displayAttributeLegendHeadingPlan(dc uintptr, layout displayPlotLayout) ([]attributeHeadingLine, displayPlotFontMetrics) {
+	font := layout.Typography.ColorTitle
+	full := strings.TrimSpace(layout.LegendTitle)
+	if full == "" {
+		return nil, font
+	}
+	lines := attributeLegendHeading(layout, font)
+	// Fit unusually large/custom captions in the fixed heading band without
+	// changing the gradient, panel title or chosen plot proportions.
+	for pt := font.PT - 1; !attributeHeadingComplete(lines, full) && pt >= 6; pt-- {
+		faces := displayNewPlotFonts(pt, font.DPI, 0)
+		trial := displayPlotFontMeasure(dc, font.DPI, pt, faces)
+		tryLines := attributeLegendHeading(layout, trial)
+		if len(tryLines) > 0 {
+			lines, font = tryLines, trial.frozen()
+		}
+		faces.close()
+	}
+	return lines, font
+}
+
+func displayPaintAttributeLegendHeading(dc uintptr, layout displayPlotLayout) {
+	lines, font := displayAttributeLegendHeadingPlan(dc, layout)
+	if len(lines) == 0 {
+		return
+	}
+	full := strings.TrimSpace(layout.LegendTitle)
+	complete := attributeHeadingComplete(lines, full)
+	paint, done := displayMeasuredTextPainter(dc, font, false)
+	defer done()
+	for _, line := range lines {
+		paint(line.text, int(line.box.Left), int(line.box.Top))
+		if !complete {
+			addPoststackSceneTip(dc, line.box, full)
 		}
 	}
 }
@@ -1696,9 +1762,26 @@ func displayDrawMeasuredCompareColorbar(dc uintptr, layout displayPlotLayout, c 
 		y0, y1 := t+i*cap/n, t+(i+1)*cap/n
 		displayFill(dc, RECT{Left: int32(l), Top: int32(y0), Right: int32(r), Bottom: int32(y1)}, c.ColorAtPosition(1-float64(i)/float64(max(1, n-1))))
 	}
-	paint, done := displayMeasuredTextPainter(dc, f.ColorTitle, false)
-	paint(layout.LegendTitle, l, int(tickArea.Top))
-	done()
+	if layout.AttributeDecorations {
+		displayPaintAttributeLegendHeading(dc, layout)
+	} else if layout.StableLegend {
+		paint, done := displayMeasuredTextPainter(dc, f.ColorTitle, false)
+		gap := max(3, displayPixelDIP(4, f.ColorTick.DPI))
+		available := int(bar.Top-tickArea.Top) - (f.ColorTick.Height+1)/2 - gap
+		rows := max(0, min(2, available/max(1, f.ColorTitle.Height)))
+		lines := attributeLegendLines(layout.LegendTitle, int(tickArea.Right)-l-gap, f.ColorTitle.Measure, rows)
+		for i, line := range lines {
+			paint(line, l, int(tickArea.Top)+i*f.ColorTitle.Height)
+		}
+		if len(lines) > 0 && strings.Join(lines, "") != strings.TrimSpace(layout.LegendTitle) {
+			addPoststackSceneTip(dc, RECT{Left: int32(l), Top: tickArea.Top, Right: tickArea.Right, Bottom: tickArea.Top + int32(len(lines)*f.ColorTitle.Height)}, layout.LegendTitle)
+		}
+		done()
+	} else {
+		paint, done := displayMeasuredTextPainter(dc, f.ColorTitle, false)
+		paint(layout.LegendTitle, l, int(tickArea.Top))
+		done()
+	}
 	pen, _, _ := pCreatePen.Call(PS_SOLID, 1, rgbRef(53, 66, 85))
 	if pen != 0 {
 		old, _, _ := pSelectObject.Call(dc, pen)
@@ -1708,6 +1791,9 @@ func displayDrawMeasuredCompareColorbar(dc uintptr, layout displayPlotLayout, c 
 	length := displayPixelDIP(c.MajorTickDIP(), f.ColorTick.DPI)
 	gap := displayPixelDIP(displayCompareBarLabelGapDIP, f.ColorTick.DPI)
 	plan := layout.ColorTicks
+	if layout.StableLegend {
+		length = min(length, max(0, (int(tickArea.Right)-r-gap)/5))
+	}
 	for _, tick := range plan.Ticks {
 		if length > 0 {
 			y := pixel(tick.Value)
@@ -1715,10 +1801,15 @@ func displayDrawMeasuredCompareColorbar(dc uintptr, layout displayPlotLayout, c 
 		}
 	}
 	shown := displayEqualTickLabelVisibility(plan.Ticks, pixel, func(string) int { return f.ColorTick.Height }, gap)
-	paint, done = displayMeasuredTextPainter(dc, f.ColorTick, false)
+	paint, done := displayMeasuredTextPainter(dc, f.ColorTick, false)
 	for i, tick := range plan.Ticks {
 		if shown[i] {
-			paint(tick.Label, r+length+gap, pixel(tick.Value)-f.ColorTick.Height/2)
+			text, x := tick.Label, r+length+gap
+			if layout.StableLegend {
+				text = attributeLegendNumber(text, tick.Value, int(tickArea.Right)-x-2, f.ColorTick.Measure)
+				x = max(r, min(x, int(tickArea.Right)-f.ColorTick.Measure(text).Width-1))
+			}
+			paint(text, x, pixel(tick.Value)-f.ColorTick.Height/2)
 		}
 	}
 	done()

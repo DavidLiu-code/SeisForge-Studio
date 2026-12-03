@@ -11,6 +11,7 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
+	core "github.com/DavidLiu-code/SeisForge-Studio/internal/attribute"
 	displaycore "github.com/DavidLiu-code/SeisForge-Studio/internal/display"
 	"github.com/DavidLiu-code/SeisForge-Studio/internal/segyanalysis"
 )
@@ -845,9 +846,126 @@ func traceScientificPlotScene(width, height int, r *traceAnalysisResult, opt tra
 		} else if d.referenceRole != "" {
 			caption = "幅度谱 (dB · 0 = " + d.referenceRole + " 峰值)"
 		}
-		s.plot(makePlot(fRect, d.axes[1], false), d, d.curves, false, caption, emptyWindow)
+		if r != nil && r.selection.Attribute != nil && !opt.SpectrumOnly {
+			q := r.selection.Attribute
+			a := traceAttributeAxes(d.axes[0].y, q)
+			s.plotAttribute(makePlot(fRect, a, true), a, q)
+			for _, box := range s.WaveBounds {
+				s.plotAttributeWindow(box, d.axes[0], q, true)
+			}
+		} else {
+			s.plot(makePlot(fRect, d.axes[1], false), d, d.curves, false, caption, emptyWindow)
+		}
 	}
 	return s
+}
+
+func traceAttributeAxes(time displaycore.Axis, q *traceAttributePresentation) traceScientificAxes {
+	minimum, maximum := math.Inf(1), math.Inf(-1)
+	for i, v := range q.Values {
+		if i < len(q.Mask) && q.Mask[i] && traceScientificFinite(v) {
+			minimum, maximum = min(minimum, v), max(maximum, v)
+		}
+	}
+	if q.HasValue && traceScientificFinite(q.Statistic) {
+		minimum, maximum = min(minimum, q.Statistic), max(maximum, q.Statistic)
+	}
+	if q.Kind == core.Phase {
+		minimum, maximum = -180, 180
+	} else if q.Component != 4 && attributeViewPositive(q.Kind) {
+		minimum = 0
+	}
+	// An along-horizon scalar is drawn only across the actual gate, not
+	// as a sample curve. Keep the stroke inside the plot's right frame.
+	if len(q.Values) == 0 && q.HasValue && q.Statistic == maximum && maximum > minimum {
+		maximum += (maximum - minimum) * .08
+	}
+	if minimum == maximum && traceScientificFinite(minimum) {
+		pad := max(1, math.Abs(minimum)*.08)
+		minimum, maximum = minimum-pad, maximum+pad
+		if q.Component != 4 && attributeViewPositive(q.Kind) {
+			minimum = max(0, minimum)
+		}
+	}
+	r := displaycore.Range{Min: minimum, Max: maximum}
+	if !r.Valid() {
+		r = displaycore.Range{Min: 0, Max: 1}
+	}
+	x := displaycore.Axis{ID: "attribute", Title: attributeViewKindName(q.Kind), Unit: q.Unit, BaseUnit: q.Unit, Data: r, View: r, TickFontPT: 10, TitleFontPT: 11}
+	return traceScientificAxes{x, time}
+}
+
+func (s *traceScientificScene) plotAttributeWindow(rect traceScientificBounds, a traceScientificAxes, q *traceAttributePresentation, marker bool) {
+	if q.Window.Count > 0 {
+		ink := uint32(rgbRef(119, 72, 158))
+		var labels []traceScientificPoint
+		var texts []string
+		for i, value := range []float64{q.Window.TopMS, q.Window.BottomMS} {
+			y := value / 1000
+			if y < a.y.View.Min || y > a.y.View.Max {
+				continue
+			}
+			p := traceScientificAt(rect, a, a.x.View.Min, y)
+			s.line(rect.l, p.y, rect.r, p.y, traceScientificStroke{ink: ink, width: s.dip(1.2), dash: []float64{s.dip(5), s.dip(3)}})
+			if marker {
+				name := "窗顶"
+				if i == 1 {
+					name = "窗底"
+				}
+				labels = append(labels, traceScientificPoint{x: rect.r - s.dip(5), y: max(rect.t+s.dip(12), p.y-s.dip(4))})
+				texts = append(texts, name+" "+displaycore.FormatCompactNumber(value)+" ms")
+			}
+		}
+		if len(labels) == 2 && math.Abs(labels[0].y-labels[1].y) < s.dip(13) {
+			s.label(texts[0]+" / "+texts[1], labels[0].x, min(labels[0].y, labels[1].y), 1, 8, ink)
+		} else {
+			for i, p := range labels {
+				s.label(texts[i], p.x, p.y, 1, 8, ink)
+			}
+		}
+	}
+	if marker {
+		y := float64(q.MarkerUS) / 1e6
+		if y >= a.y.View.Min && y <= a.y.View.Max {
+			p := traceScientificAt(rect, a, a.x.View.Min, y)
+			s.line(rect.l, p.y, rect.r, p.y, traceScientificStroke{ink: traceScientificMarker, width: s.dip(.8), dash: []float64{s.dip(3), s.dip(3)}})
+		}
+	}
+}
+
+func (s *traceScientificScene) plotAttribute(rect traceScientificBounds, a traceScientificAxes, q *traceAttributePresentation) {
+	if rect.width() < s.dip(44) || rect.height() < s.dip(35) {
+		return
+	}
+	s.label(q.Title, (rect.l+rect.r)/2, rect.t-s.dip(10), 0, 11, traceScientificInk)
+	// Reuse the scientific figure axes and time transform. This panel has no
+	// spectrum axis hit regions and cannot change the trace analysis input.
+	hits := len(s.axisHits)
+	s.frame(rect, a, a, "attribute", true, false, 1)
+	s.axisHits = s.axisHits[:hits]
+	stroke := traceScientificStroke{ink: uint32(rgbRef(107, 52, 157)), width: s.dip(1.8)}
+	runs := traceScientificRuns(len(q.Values), func(k int) (traceScientificPoint, bool) {
+		value := q.Values[k]
+		if k >= len(q.Mask) || !q.Mask[k] || !traceScientificFinite(value) {
+			return traceScientificPoint{}, false
+		}
+		t := (float64(q.StartUS) + float64(k)*float64(q.IntervalUS)) / 1e6
+		return traceScientificAt(rect, a, value, t), true
+	})
+	if q.HasValue && q.Window.Count > 0 {
+		p := traceScientificAt(rect, a, q.Statistic, q.Window.TopMS/1000)
+		r := traceScientificAt(rect, a, q.Statistic, q.Window.BottomMS/1000)
+		runs = append(runs, []traceScientificPoint{p, r})
+	}
+	if clipped := traceScientificClipRuns(runs, rect); len(clipped) > 0 {
+		s.paths = append(s.paths, traceScientificPath{runs: clipped, stroke: stroke, clip: &rect})
+	} else {
+		s.label("当前时间无有效属性值", (rect.l+rect.r)/2, (rect.t+rect.b)/2, 0, 10, traceScientificInk)
+	}
+	s.plotAttributeWindow(rect, a, q, true)
+	if q.Window.Count > 0 {
+		s.label(fmt.Sprintf("%d 有效样点（原道 #%d–%d）", q.Window.Count, q.Window.First+1, q.Window.Last+1), rect.r-s.dip(6), rect.t+s.dip(22), 1, 8, stroke.ink)
+	}
 }
 
 var traceScientificPolyline = gdi32.NewProc("Polyline")

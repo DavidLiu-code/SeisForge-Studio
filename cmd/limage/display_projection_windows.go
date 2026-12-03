@@ -228,14 +228,14 @@ func volumeDisplayAxes() []displaycore.Axis {
 		projectedDisplayAxis("crossline", "Crossline", "", float64(b.CrosslineMin), float64(b.CrosslineMax)),
 	}
 	if volumeF != nil {
-		dt := float64(volumeF.Info.SampleIntervalUS) / 1000
-		out = append(out, projectedDisplayAxis("time", "时间", "ms", float64(volumeSampleMin)*dt, float64(volumeSampleMax)*dt))
+		out = append(out, projectedDisplayAxis("time", "绝对时间", "ms", volumeActiveTimeUS(float64(volumeSampleMin))/1000, volumeActiveTimeUS(float64(volumeSampleMax))/1000))
 	}
 	return out
 }
 
 func volumeDisplayStatistics() func(context.Context) (displaycore.Stats, error) {
 	path, g, il, xl := volumePath, volumeG, volumeIL, volumeXL
+	clock := activeVolumeSampleClock()
 	first, last, sample, normalize := volumeSampleMin, volumeSampleMax, volumeSample, agc
 	return func(ctx context.Context) (displaycore.Stats, error) {
 		var stats displaycore.Stats
@@ -252,9 +252,14 @@ func volumeDisplayStatistics() func(context.Context) (displaycore.Stats, error) 
 			}
 			for _, trace := range traces {
 				if !seen[trace] {
-					if err := remainingTraceStats(ctx, &stats, reader, []int64{trace}, first, last, normalize); err != nil {
+					if err := ctx.Err(); err != nil {
 						return stats, err
 					}
+					x, err := reader.ReadVolumeTraceWindow(clock, trace, first, last)
+					if err != nil {
+						return stats, err
+					}
+					remainingCollectTrace(&stats, x, nil, normalize)
 					seen[trace] = true
 				}
 			}
@@ -266,10 +271,11 @@ func volumeDisplayStatistics() func(context.Context) (displaycore.Stats, error) 
 			if err := ctx.Err(); err != nil {
 				return stats, err
 			}
-			v, err := reader.ReadSample(trace, sample)
+			x, err := reader.ReadVolumeTraceWindow(clock, trace, sample, sample)
 			if err != nil {
 				return stats, err
 			}
+			v := x[0]
 			stats.Add(v)
 			if normalize {
 				stats.AddMapped(v) // Time Slice is not AGC-normalized.
@@ -296,39 +302,35 @@ func volumeDisplayDifferenceStatistics() func(context.Context) (displaycore.Stat
 			return stats, err
 		}
 		defer fb.Close()
-		x0, x1 := a.sampleMin, min(a.sampleMax, fa.Info.SamplesPerTrace-1, fb.Info.SamplesPerTrace-1)
+		clock := volumeSceneSampleClock(a)
+		x0, x1 := a.sampleMin, a.sampleMax
 		seen := map[int64]bool{}
 		if x0 <= x1 {
 			for axis, coord := range []int32{a.il, a.xl} {
-				indicesA, coordsA, lineA, eA := a.g.LineTraceNumbers(axis, coord)
-				indicesB, coordsB, lineB, eB := b.g.LineTraceNumbers(axis, coord)
-				if eA != nil || eB != nil || lineA != lineB {
+				pairsA, pairsB, ok := volumeResidualLinePairs(a.g, b.g, axis, coord)
+				if !ok {
 					continue
 				}
-				pairsA, pairsB, _ := pairLineTracesByCoord(indicesA, coordsA, indicesB, coordsB)
 				for i, ta := range pairsA {
 					if err := ctx.Err(); err != nil {
 						return stats, err
 					}
-					if seen[ta] {
+					if ta < 0 || seen[ta] {
 						continue
 					}
-					x, err := fa.ReadTraceWindow(ta, x0, x1)
+					x, err := segy.ReadVolumeDifferenceWindow(fa, fb, clock, ta, pairsB[i], x0, x1)
 					if err != nil {
 						return stats, err
 					}
-					y, err := fb.ReadTraceWindow(pairsB[i], x0, x1)
-					if err != nil {
-						return stats, err
-					}
-					remainingCollectTrace(&stats, x, y, false)
+					remainingCollectTrace(&stats, x, nil, false)
 					seen[ta] = true
 				}
 			}
 		}
-		if a.sample < 0 || a.sample >= fa.Info.SamplesPerTrace || a.sample >= fb.Info.SamplesPerTrace {
+		if a.sample < 0 || a.sample >= clock.SampleCount {
 			return stats, nil
 		}
+		matches := volumeUniqueTraceMatches(a.g, b.g)
 		for i, ta := range a.g.TraceNumbers {
 			if err := ctx.Err(); err != nil {
 				return stats, err
@@ -336,26 +338,14 @@ func volumeDisplayDifferenceStatistics() func(context.Context) (displaycore.Stat
 			if seen[ta] && a.sample >= x0 && a.sample <= x1 {
 				continue
 			}
-			if i >= len(a.g.RowOfTrace) || i >= len(a.g.ColOfTrace) {
-				break
-			}
-			r, c := int(a.g.RowOfTrace[i]), int(a.g.ColOfTrace[i])
-			if r < 0 || r >= len(a.g.InlineValues) || c < 0 || c >= len(a.g.CrosslineValues) {
+			if matches[i] < 0 {
 				continue
 			}
-			tb, ok := b.g.TraceAt(a.g.InlineValues[r], a.g.CrosslineValues[c])
-			if !ok || tb < 0 {
-				continue
-			}
-			x, err := fa.ReadSample(ta, a.sample)
+			x, err := segy.ReadVolumeDifferenceWindow(fa, fb, clock, ta, matches[i], a.sample, a.sample)
 			if err != nil {
 				return stats, err
 			}
-			y, err := fb.ReadSample(tb, a.sample)
-			if err != nil {
-				return stats, err
-			}
-			stats.Add(x - y)
+			stats.Add(x[0])
 		}
 		return stats, nil
 	}
@@ -385,6 +375,13 @@ func volumeDisplayRegister(hdc uintptr, area RECT, regions map[string]RECT) {
 		color.Title = "差值振幅"
 		mapping, stats = &color, volumeDisplayDifferenceStatistics()
 	}
+	attributeMap := volumeAttribute.paintMap
+	if attributeMap != nil {
+		// A color from the attribute texture is not a seismic amplitude.
+		// Keep the existing axis surface, but do not expose its raw legend
+		// or amplitude statistics on the attribute bar.
+		mapping, stats, bar = nil, nil, RECT{}
+	}
 	displayRegister(volumeHwnd, key, displaySurface{Title: "正交切片 · Inline / Crossline / 时间", Identity: identity,
 		StatsVersion: fmt.Sprintf("%d:%d:%d:%d:%d:%t", volumeIL, volumeXL, volumeSample, volumeSampleMin, volumeSampleMax, agc),
 		Axes:         axes, Color: mapping, ColorDomain: domain, Plot: area, Regions: regions, ColorRegion: bar, ReadStats: stats, Apply: func(displaycore.Settings) error {
@@ -411,6 +408,8 @@ func volumeDisplayRegister(hdc uintptr, area RECT, regions map[string]RECT) {
 		}})
 	if mapping != nil {
 		displayDrawColorbar(hdc, bar, remainingColor(volumeHwnd, key, color))
+	} else if attributeMap != nil {
+		volumeAttributeDrawLegend(hdc, area, *attributeMap)
 	}
 }
 

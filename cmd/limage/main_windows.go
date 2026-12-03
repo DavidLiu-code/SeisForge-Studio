@@ -294,6 +294,7 @@ const (
 	IDP_DISPMODE   = 2013
 	IDP_PLOT_TYPE  = 2014
 	IDP_GAIN_RANGE = 2015
+	IDP_SIZE       = 2016
 )
 
 type POINT struct{ X, Y int32 }
@@ -1369,6 +1370,9 @@ func createParamUI() {
 		pc.axes[i] = e
 		addPageCtrl(0, e)
 	}
+	if profileEditorSupports(&displayEditor{owner: paramOwner}) {
+		addPageCtrl(0, createPoststackNamedToolButton(paramHwnd, IDP_SIZE, 0, "显示大小…", WS_VISIBLE|BS_PUSHBUTTON, 25, 154, 112, 24))
+	}
 	g2 := createCtrl(paramHwnd, "BUTTON", "", WS_CHILD|WS_VISIBLE|BS_GROUPBOX, 13, 199, 337, 54, 0)
 	addPageCtrl(0, g2)
 	rt := createCtrl(paramHwnd, "BUTTON", "时间域", WS_CHILD|WS_VISIBLE|BS_AUTORADIOBUTTON|WS_GROUP, 29, 211, 80, 18, 0)
@@ -1696,6 +1700,9 @@ func wndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		if displayNavigationBegin(h, mx, my) {
 			return 0
 		}
+		if wParam&8 != 0 && sf != nil && pointInImage(mx, my) {
+			return 0 // reserve the first native click for Ctrl+double-click
+		}
 		if zoomMode && sf != nil {
 			mx, my := mousePoint(lParam)
 			if pointInImage(mx, my) {
@@ -1746,6 +1753,23 @@ func wndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 		if displaySurfaceClick(h, x, y, msg == WM_RBUTTONUP) {
+			return 0
+		}
+		if msg == WM_LBUTTONDBLCLK && sf != nil && pointInImage(x, y) {
+			if wParam&8 == 0 {
+				resetDisplay()
+			} else if tr, sm, _, ok := coordinateAtPixel(x, y); ok {
+				ax, err := sf.ExportTraceSampleClock(tr - 1)
+				if err != nil || sm < 0 || sm >= ax.SampleCount || ax.IntervalUS <= 0 {
+					setStatusBase("单道分析：当前位置无有效物理时间样点。")
+					return 0
+				}
+				a, b := max(0, lastStats.SampleStart), min(ax.SampleCount-1, lastStats.SampleEnd)
+				showTraceAnalysisSelection(traceAnalysisSelection{Targets: []traceAnalysisTarget{{
+					Role: "A", Path: sf.Info.Path, Trace: tr - 1, SampleStart: a, SampleEnd: b, MarkerSample: sm, PhysicalWindow: true,
+					FirstUS: ax.OriginUS + int64(a)*int64(ax.IntervalUS), LastUS: ax.OriginUS + int64(b)*int64(ax.IntervalUS),
+				}}, Context: fmt.Sprintf("物理道 %d · %s", tr, formatAdaptiveTimeMS(float64(ax.OriginUS+int64(sm)*int64(ax.IntervalUS))/1000))})
+			}
 			return 0
 		}
 	case WM_EXITSIZEMOVE:
@@ -1813,6 +1837,13 @@ func paramWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 		switch id {
+		case IDP_SIZE:
+			if int(wParam>>16&65535) == 0 && parameterDialogSourceCurrent() {
+				pUpdateWindow.Call(paramOwner)
+				if !profileOpenSizeEditor(paramOwner, poststackParamKey(paramOwner)) {
+					message(h, "显示大小", "请等当前剖面显示后再打开显示大小。", MB_OK|MB_ICONINFORMATION)
+				}
+			}
 		case IDP_LIMIT:
 			on := isChecked(pc.limit)
 			if on {
@@ -2058,7 +2089,7 @@ func main() {
 			break
 		}
 		observePrestackCompareControlKey(m.Hwnd, m.Message, m.WParam)
-		if translateDisplayEditorMessage(&m) || translateCompareGeometryDialogMessage(&m) || translateAlgorithmDialogMessage(&m) || translatePoststackSpectrumMessage(&m) || translateNumericalExportMessage(&m) {
+		if annotationPreTranslate(&m) || attributePreTranslate(&m) || attributeViewKeyMessage(&m) || translateDisplayEditorMessage(&m) || translateCompareGeometryDialogMessage(&m) || translateAlgorithmDialogMessage(&m) || translatePoststackSpectrumMessage(&m) || translateNumericalExportMessage(&m) {
 			continue
 		}
 		// These windows are reconstructed as ordinary top-level Win32 windows,

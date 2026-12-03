@@ -314,7 +314,7 @@ func setComparePathDirect(which int, path string) bool {
 	cancelPoststackCompareExport()
 	if which == 0 {
 		invalidatePoststackViewFilterB()
-		compareAPath = path
+		setCompareAForNewLoad(path)
 		compareBPath = ""
 		compareBVisible = false
 		compareWorkspaceActive = false

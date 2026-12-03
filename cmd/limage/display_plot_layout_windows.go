@@ -40,6 +40,8 @@ type displayPlotLayout struct {
 	ColorTicks               displaycore.TickPlan
 	Metrics                  displayPlotMetrics
 	Compare                  bool
+	StableLegend             bool // attribute cell geometry is independent of legend contents
+	AttributeDecorations     bool // the 2D attribute grid reserves a separate heading and Y rail
 	CompareTitle             string
 	LegendTitle              string
 	Typography               displayCompareTypography
@@ -931,18 +933,46 @@ func displayCompareMeasuredInsets(in displayPlotInput, width, height int, shared
 
 // Keep the three plot rectangles aligned and equal but only reserve the
 // horizontal decorations a panel actually uses (not all panels' maximum).
-func displayCompareSceneLayouts(m displayPlotMetrics, outer RECT, inputs []displayPlotInput) []displayPlotLayout {
+func displayCompareSceneLayouts(m displayPlotMetrics, outer RECT, inputs []displayPlotInput, stableLegend ...bool) []displayPlotLayout {
 	n := len(inputs)
 	if n == 0 {
 		return nil
 	}
 	width, height := max(0, int(outer.Right-outer.Left)), max(0, int(outer.Bottom-outer.Top))
-	gap := max(0, min(displayPixelDIP(displayComparePanelGapDIP, m.DPI), (width-n)/max(1, n-1)))
+	stable := len(stableLegend) > 0 && stableLegend[0]
+	gapDIP := float64(displayComparePanelGapDIP)
+	if stable {
+		gapDIP = 14
+	}
+	gap := max(0, min(displayPixelDIP(gapDIP, m.DPI), (width-n)/max(1, n-1)))
 	avail := max(0, width-gap*(n-1))
 	ins := make([]displayPlotInsets, n)
 	var commonTop, commonBottom int
 	plotW, plotH := max(1, avail/n), max(1, height)
-	for pass := 0; pass < 4; pass++ {
+	if stable {
+		// Reserve fixed rails for numbers and a separate header for the
+		// legend title. None of these budgets depend on the active attribute
+		// or the visibility, formatting or measured width of its decorations.
+		per := max(1, avail/n)
+		decor := 0
+		for i := range ins {
+			rightDIP := 80.0
+			if i == n-1 {
+				rightDIP = 108
+			}
+			ins[i].Left = min(displayPixelDIP(64, m.DPI), per/5)
+			ins[i].Right = min(displayPixelDIP(rightDIP, m.DPI), per/3)
+			decor += ins[i].Left + ins[i].Right
+		}
+		headerDIP := 54.0
+		if per < displayPixelDIP(360, m.DPI) {
+			headerDIP = 68 // allow a second caption row before shrinking text on narrow panels
+		}
+		commonTop = min(displayPixelDIP(headerDIP, m.DPI), height/4)
+		commonBottom = min(displayPixelDIP(46, m.DPI), height/4)
+		plotW, plotH = max(1, (avail-decor)/n), max(1, height-commonTop-commonBottom)
+	}
+	for pass := 0; !stable && pass < 4; pass++ {
 		horizontal := 0
 		ref := displayCompareReferenceTicks{input: inputs[0]}
 		for i, in := range inputs {
@@ -986,18 +1016,24 @@ func displayCompareSceneLayouts(m displayPlotMetrics, outer RECT, inputs []displ
 			ref.plans = plans
 		}
 		bar, gradient := RECT{}, RECT{}
-		if in.Color != nil && !in.Color.Hidden {
+		if in.Color != nil && (!in.Color.Hidden || stable) {
 			f := in.Typography
 			left := plot.Right + int32(displayPixelDIP(displayCompareBarGapDIP, m.DPI))
 			gradient = RECT{Left: left, Top: plot.Top, Right: min(cell.Right, left+int32(displayPixelDIP(displayCompareBarWidthDIP, m.DPI))), Bottom: plot.Bottom}
 			bar = RECT{Left: left, Top: plot.Top - int32(f.ColorTitle.Height+(f.ColorTick.Height+1)/2+displayPixelDIP(5, m.DPI)), Right: cell.Right, Bottom: min(cell.Bottom, plot.Bottom+int32((f.ColorTick.Height+1)/2))}
+			if stable {
+				bar.Top = cell.Top
+			}
+			if in.Color.Hidden {
+				bar = RECT{} // preserve reserved geometry but never hit a hidden legend
+			}
 		}
 		regions := map[string]RECT{
 			in.X.ID: {Left: plot.Left, Top: plot.Bottom, Right: plot.Right, Bottom: cell.Bottom},
 			in.Y.ID: {Left: cell.Left, Top: plot.Top, Right: plot.Left, Bottom: plot.Bottom},
 		}
 		rows := displayCompareHorizontalRows(in, plans[in.X.ID], plans[in.Y.ID], cp, int(plot.Right-plot.Left))
-		out[i] = displayPlotLayout{Outer: cell, Plot: plot, ColorRegion: bar, ColorGradient: gradient, Regions: regions, AxisTicks: plans, ColorTicks: cp, Metrics: m, Compare: true, CompareTitle: in.CompareTitle, LegendTitle: in.LegendTitle, Typography: in.Typography.frozen(), HorizontalAxis: rows}
+		out[i] = displayPlotLayout{Outer: cell, Plot: plot, ColorRegion: bar, ColorGradient: gradient, Regions: regions, AxisTicks: plans, ColorTicks: cp, Metrics: m, Compare: true, StableLegend: stable, AttributeDecorations: stable, CompareTitle: in.CompareTitle, LegendTitle: in.LegendTitle, Typography: in.Typography.frozen(), HorizontalAxis: rows}
 		x0 = int(cell.Right) + gap
 	}
 	frozen := displayFreezeMetrics(m)

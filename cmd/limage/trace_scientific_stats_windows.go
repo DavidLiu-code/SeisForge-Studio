@@ -44,8 +44,11 @@ func ReferenceSNRText(result segyanalysis.ReferenceSNR, reason string) string {
 
 type traceStatsTable struct {
 	identity, snr, context, note string
+	headers                      [4]string
 	rows                         [][4]string
 }
+
+var traceComparativeStatsHeaders = [4]string{"指标", "A", "B", "A−B"}
 
 func traceScientificResultIssues(r *traceAnalysisResult) string {
 	if r == nil {
@@ -64,11 +67,16 @@ func traceScientificResultIssues(r *traceAnalysisResult) string {
 }
 
 func makeTraceStatsTable(r *traceAnalysisResult) traceStatsTable {
-	d := traceStatsTable{identity: "尚无分析结果"}
+	d := traceStatsTable{identity: "尚无分析结果", headers: traceComparativeStatsHeaders}
 	if r == nil || r.snapshot == nil {
 		return d
 	}
 	s := r.snapshot
+	if r.selection.Attribute != nil {
+		for i, role := range traceScientificCheckboxRoleNames(r.selection) {
+			d.headers[i+1] = role
+		}
+	}
 	d.identity = traceScientificIdentityText(r)
 	d.note = traceScientificResultIssues(r)
 	short := displaycore.FormatCompactNumber
@@ -107,6 +115,8 @@ func makeTraceStatsTable(r *traceAnalysisResult) traceStatsTable {
 			d.context = windowLabel + "：" + window(s.ComparisonStartUS, s.ComparisonIntervalUS, s.ComparisonOverlapSamples) + " · "
 		}
 		d.note = strings.Join(nonemptyTraceStatsNotes(help, d.note), "\r\n")
+	} else if r.selection.Attribute != nil {
+		d.snr = "属性单道仅分析当前来源，不计算 A/B 信噪比。"
 	} else {
 		d.snr = referenceSNRLabel + "：" + ReferenceSNRText(s.ReferenceSNR, "当前没有可配对的 A/B")
 	}
@@ -224,7 +234,7 @@ func makeTraceStatsTable(r *traceAnalysisResult) traceStatsTable {
 	})
 	for i, column := range columns {
 		if column != nil && column.SpectrumError != "" {
-			d.note = strings.Join(nonemptyTraceStatsNotes(d.note, [3]string{"A", "B", "A−B"}[i]+" 频谱："+column.SpectrumError), " · ")
+			d.note = strings.Join(nonemptyTraceStatsNotes(d.note, d.headers[i+1]+" 频谱："+column.SpectrumError), " · ")
 		}
 	}
 	return d
@@ -245,7 +255,7 @@ func traceScientificStatsText(result *traceAnalysisResult) string {
 	var b strings.Builder
 	b.WriteString(strings.Join(nonemptyTraceStatsNotes(d.identity, d.snr, d.context, d.note), "\r\n"))
 	if len(d.rows) > 0 {
-		b.WriteString("\r\n\r\n指标\tA\tB\tA−B")
+		b.WriteString("\r\n\r\n" + strings.Join(d.headers[:], "\t"))
 	}
 	for _, row := range d.rows {
 		b.WriteString("\r\n" + strings.Join(row[:], "\t"))
@@ -270,7 +280,7 @@ func createComparativeStatsList(owner uintptr, id int) uintptr {
 	list := createCtrl(owner, "SysListView32", "", WS_CHILD|WS_TABSTOP|WS_BORDER|WS_VSCROLL|traceLVSReport|traceLVSSingleSel|traceLVSNoSortHeader, 0, 0, 1, 1, id)
 	flags := uintptr(traceLVSExGridLines | traceLVSExFullRowSelect | traceLVSExDoubleBuffer)
 	pSendMessageW.Call(list, traceLVMSetExtendedListStyle, flags, flags)
-	for i, title := range []string{"指标", "A", "B", "A−B"} {
+	for i, title := range traceComparativeStatsHeaders {
 		column := traceHeaderLVColumn{Mask: traceLVCFFormat | traceLVCFWidth | traceLVCFText | traceLVCFSubItem, Cx: 100, PszText: u16(title), ISubItem: int32(i)}
 		pSendMessageW.Call(list, traceLVMInsertColumnW, uintptr(i), uintptr(unsafe.Pointer(&column)))
 	}
@@ -302,6 +312,10 @@ func (u *traceScientificStatsControls) show(show bool, r *traceAnalysisResult, p
 		return
 	}
 	u.built, u.last = true, r
+	for i, title := range d.headers {
+		column := traceHeaderLVColumn{Mask: traceLVCFText, PszText: u16(title)}
+		pSendMessageW.Call(u.list, traceLVMSetColumnW, uintptr(i), uintptr(unsafe.Pointer(&column)))
+	}
 	updateComparativeStatsList(u.list, d.rows)
 }
 

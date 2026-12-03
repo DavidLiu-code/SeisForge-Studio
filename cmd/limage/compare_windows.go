@@ -77,7 +77,7 @@ type compareControls struct {
 	// Main workspace toolbar migrated from the legacy entry window.
 	open, save, fixed, mark, data, params, zoom, origin    uintptr
 	mail, update, about, compare, volume, spectrum, export uintptr
-	traceInspect                                           uintptr
+	traceInspect, attribute                                uintptr
 	loadB                                                  uintptr
 	toolbar                                                *poststackToolbarResources
 	aLabel, bLabel                                         uintptr
@@ -169,15 +169,6 @@ type compareSliceResult struct {
 	err              error
 }
 
-type compareAnnotation struct {
-	Mode           int     // 0 section, 1 time slice
-	Kind           int     // 0 rectangle, 1 ellipse, 2 line
-	X0, Y0, X1, Y1 float64 // world coordinates: trace/sample or crossline/inline
-	Line           int32
-	Source         string
-	Geometry       int64
-}
-
 type compareGeomDetectResult struct {
 	owner       uintptr
 	gen         int64
@@ -244,10 +235,6 @@ var (
 	compareCrosshairValid                                                  bool
 	compareCrosshairWorldX, compareCrosshairWorldY                         float64
 	compareTool                                                            poststackCanvasTool
-	compareAnnotDragging                                                   bool
-	compareAnnotPanel                                                      int
-	compareAnnotX0, compareAnnotY0, compareAnnotX1, compareAnnotY1         int
-	compareAnnotations                                                     []compareAnnotation
 	compareDtAUS                                                           int
 	compareLineCoord                                                       int32
 	compareLineXMin, compareLineXMax                                       float64
@@ -286,7 +273,7 @@ func showCompareWindow() {
 	compareCrosshairOn = true
 	compareCrosshairValid = false
 	compareTool = poststackToolIdle
-	compareAnnotations = nil
+	annotationReset()
 	if sf != nil {
 		compareTraceStart, compareTraceEnd, compareTraceStep = traceStart, traceEnd, traceStep
 		compareSampleStart, compareSampleEnd = sampleStart, sampleEnd
@@ -315,6 +302,20 @@ func showCompareWindow() {
 func compareHasB() bool    { return compareBPath != "" }
 func compareActiveB() bool { return compareBVisible && compareBPath != "" }
 
+// A successful open starts a new browsing session even if it reuses the
+// window or reopens the same filename. Compare navigation and B changes do not.
+func setCompareAForNewLoad(path string) {
+	attributeCloseForNewA()
+	annotationReset()
+	profileClearFixedDisplaySizing(compareHwnd)
+	profileCloseViewport(compareHwnd)
+	compareAPath = path
+	if o := displayOwners[compareHwnd]; o != nil && o.editor != nil {
+		o.editor.profileSizeToken = ""
+		displayRefreshEditorLive(compareHwnd)
+	}
+}
+
 // workspaceSyncAFromMain is called after the legacy range-first load dialog
 // commits A. The hidden legacy main window remains only as a compatibility
 // controller for the reconstructed dialogs; this workspace is the visible UI.
@@ -328,7 +329,7 @@ func workspaceSyncAFromMain() {
 	cancelCadzowTask()
 	cancelPoststackCompareExport()
 	invalidatePoststackViewFilterB()
-	compareAPath = sf.Info.Path
+	setCompareAForNewLoad(sf.Info.Path)
 	compareBPath = ""
 	compareShowDiff = false
 	compareBVisible = false
@@ -376,7 +377,7 @@ var poststackToolbarCaptions = map[int]string{
 	ID_DATA: "数据信息", ID_PARAMS: "参数", ID_ZOOM: "缩放", ID_ORIGIN: "复位",
 	ID_MAIL: "反馈", ID_UPDATE: "更新", ID_ABOUT: "关于", ID_COMPARE: "比", ID_VOLUME: "体",
 	IDCMP_B: "加载 B", IDCMP_CADZOW: "算法处理", IDCMP_CLOSE_B: "关闭 B", IDCMP_DIFF: "A−B",
-	IDCMP_SPECTRUM: "谱", IDCMP_EXPORT: "出", IDCMP_TRACE_INSPECT: "道",
+	IDCMP_SPECTRUM: "谱", IDCMP_EXPORT: "出", IDCMP_TRACE_INSPECT: "道", IDCMP_ATTRIBUTE: "属",
 	IDCMP_REFRESH: "复位视图", IDCMP_AUTOGEOM: "几何设置",
 }
 
@@ -467,7 +468,7 @@ func poststackToolbarRectsAtDPI(width int, hasA, active, hasB bool, dpi int, mea
 			button(IDCMP_DIFF)
 		}
 		palette()
-		for _, id := range []int{ID_MARK, ID_FIXED, ID_DATA, ID_PARAMS, ID_ZOOM, ID_ORIGIN, ID_VOLUME, IDCMP_SPECTRUM, IDCMP_TRACE_INSPECT, IDCMP_EXPORT} {
+		for _, id := range []int{ID_MARK, ID_FIXED, ID_DATA, ID_PARAMS, ID_ZOOM, ID_ORIGIN, ID_VOLUME, IDCMP_SPECTRUM, IDCMP_TRACE_INSPECT, IDCMP_ATTRIBUTE, IDCMP_EXPORT} {
 			button(id)
 		}
 	} else {
@@ -479,7 +480,7 @@ func poststackToolbarRectsAtDPI(width int, hasA, active, hasB bool, dpi int, mea
 			button(id)
 		}
 		button(ID_COMPARE)
-		for _, id := range []int{ID_VOLUME, IDCMP_SPECTRUM, IDCMP_TRACE_INSPECT, IDCMP_EXPORT} {
+		for _, id := range []int{ID_VOLUME, IDCMP_SPECTRUM, IDCMP_TRACE_INSPECT, IDCMP_ATTRIBUTE, IDCMP_EXPORT} {
 			button(id)
 		}
 	}
@@ -536,6 +537,7 @@ func compareToolbarControls() []struct {
 		{IDCMP_B, cc.loadB}, {IDCMP_CADZOW, cc.generateB}, {IDCMP_CLOSE_B, cc.closeB},
 		{IDCMP_DIFF, cc.diff}, {IDCMP_SPECTRUM, cc.spectrum}, {IDCMP_EXPORT, cc.export},
 		{IDCMP_TRACE_INSPECT, cc.traceInspect}, {IDCMP_ALABEL, cc.aLabel}, {IDCMP_BLABEL, cc.bLabel},
+		{IDCMP_ATTRIBUTE, cc.attribute},
 	}
 }
 
@@ -567,12 +569,16 @@ func layoutComparePathLabels() {
 		}
 	}
 	if cc.compare != 0 {
-		caption := poststackToolAccessibleCaption(ID_COMPARE, active)
+		compareActionActive := active || attributeViewIsOpen()
+		caption := poststackToolAccessibleCaption(ID_COMPARE, compareActionActive)
+		if attributeViewIsOpen() {
+			caption = "退出属性对比，返回原剖面或 A/B 对比"
+		}
 		if getText(cc.compare) != caption {
 			setText(cc.compare, caption)
 		}
-		if pSendMessageWCheck(cc.compare) != active {
-			pSendMessageW.Call(cc.compare, BM_SETCHECK, uintptr(boolToInt(active)), 0)
+		if pSendMessageWCheck(cc.compare) != compareActionActive {
+			pSendMessageW.Call(cc.compare, BM_SETCHECK, uintptr(boolToInt(compareActionActive)), 0)
 		}
 	}
 	if cc.diff != 0 {
@@ -718,7 +724,13 @@ func layoutCompareStatusProgress() {
 	active := compareAPath != ""
 	progress := active && compareProgressVisible
 	showNotice := active && compareNoticeVisible && !progress
-	r := compareChromeStatusRects(cw-profileCompareControlReserve(cw), progress)
+	width := cw - profileCompareControlReserve(cw)
+	r := compareChromeStatusRects(width, progress)
+	if attributeViewIsOpen() && !progress && !showNotice {
+		// Attribute readouts include both quantities and the sampled window.
+		// Give them priority over incidental status text in this row.
+		r = compareChromeAttributeStatusRects(width)
+	}
 	put := func(h uintptr, r RECT, visible bool) {
 		if h != 0 {
 			pMoveWindow.Call(h, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 1)
@@ -811,6 +823,7 @@ func createPoststackToolbar() {
 	cc.spectrum = createPoststackToolbarButton(IDCMP_SPECTRUM, BS_PUSHBUTTON)
 	cc.export = createPoststackToolbarButton(IDCMP_EXPORT, BS_PUSHBUTTON)
 	cc.traceInspect = createPoststackToolbarButton(IDCMP_TRACE_INSPECT, toggle)
+	cc.attribute = createPoststackToolbarButton(IDCMP_ATTRIBUTE, BS_PUSHBUTTON)
 	cc.generateB = createPoststackToolbarButton(IDCMP_CADZOW, BS_PUSHBUTTON)
 	cc.closeB = createPoststackToolbarButton(IDCMP_CLOSE_B, BS_PUSHBUTTON)
 	pEnableWindow.Call(cc.diff, 0)
@@ -848,7 +861,7 @@ func createCompareUI() {
 	cc.rectTool = createPoststackNamedToolButton(compareHwnd, IDCMP_RECTTOOL, 0, "矩形", WS_VISIBLE|poststackPushToggle, 94, 67, 54, 23)
 	cc.ellipseTool = createPoststackNamedToolButton(compareHwnd, IDCMP_ELLIPSETOOL, 0, "椭圆", WS_VISIBLE|poststackPushToggle, 152, 67, 54, 23)
 	cc.lineTool = createPoststackNamedToolButton(compareHwnd, IDCMP_LINETOOL, 0, "线段", WS_VISIBLE|poststackPushToggle, 210, 67, 54, 23)
-	cc.clearAnn = createPoststackNamedToolButton(compareHwnd, IDCMP_CLEARANN, 0, "清除标注", WS_VISIBLE|BS_PUSHBUTTON, 272, 67, 72, 23)
+	cc.clearAnn = createPoststackNamedToolButton(compareHwnd, IDCMP_CLEARANN, 0, "标注工具", WS_VISIBLE|BS_PUSHBUTTON, 272, 67, 72, 23)
 	cc.close = createPoststackNamedToolButton(compareHwnd, IDCMP_CLOSE, 0, "关闭", WS_VISIBLE|BS_PUSHBUTTON, 350, 67, 52, 23)
 	syncPoststackCompareToolButtons()
 	cc.coordinates = createCtrl(compareHwnd, "STATIC", "当前坐标：—", WS_CHILD|poststackPathLabelStyle, 416, 70, 0, 20, 0)
@@ -948,6 +961,12 @@ func comparePanelRects() (RECT, RECT) {
 }
 
 func comparePanelRect(panel int) RECT {
+	if r, ok := attributeViewRect(panel); ok {
+		return r
+	}
+	if p, ok := profileCanvasPlotAt(panel); ok {
+		return p.plot
+	}
 	if profileCompareCompositeFrame() != nil && panel >= 0 && panel < 3 {
 		return profileCompareLayouts()[panel].Plot
 	}
@@ -1650,7 +1669,7 @@ func applyComparePath(which int, p string) bool {
 		setPoststackCompareTool(poststackToolIdle)
 		displayCloseDistance(compareHwnd)
 		cancelPoststackCompareExport()
-		compareAPath = p
+		setCompareAForNewLoad(p)
 		compareBPath = ""
 		compareBVisible = false
 		compareWorkspaceActive = false
@@ -2829,6 +2848,7 @@ func paintSeismicComparePanel(dc uintptr, r RECT, p comparePanel, panel int, reg
 	if register {
 		p = seismicRegisterCompare(r, p, panel)
 	}
+	p = profileCanvasFitAmplitude(compareHwnd, panel, p)
 	rx, ry := seismicCompareReverse(panel)
 	raster := seismicCompareRasterRect(panel, r)
 	if !paintPoststackWaveforms(dc, r, raster, p, panel, rx, ry) && !displayPaintCompareDistance(dc, raster, p, panel, rx, ry) {
@@ -2843,6 +2863,12 @@ func paintSeismicComparePanel(dc uintptr, r RECT, p comparePanel, panel int, reg
 }
 
 func compareWorldAtPixel(panel, px, py int) (float64, float64, bool) {
+	if attributeViewIsOpen() && compareMode != 2 {
+		return attributeViewAbsolutePoint(panel, px, py)
+	}
+	if _, ok := profileCanvasPlotAt(panel); ok {
+		return profileCanvasWorldAt(panel, px, py)
+	}
 	if profileCompareCompositeFrame() != nil {
 		return profileCompareWorldAtPixel(panel, px, py)
 	}
@@ -3165,6 +3191,9 @@ func compareTimeSliceSelectionForWorld(panel int, worldX, worldY float64) (trace
 // mouse integration and regression tests. It never opens a Reader or touches
 // an HWND.
 func compareTraceSelectionForWorld(panel int, worldX, worldY float64) (traceAnalysisSelection, error) {
+	if _, ok := profileCanvasPlotAt(panel); ok {
+		return profileCanvasSelectionAtWorld(panel, worldX, worldY)
+	}
 	var selection traceAnalysisSelection
 	var err error
 	if compareMode == 0 || compareMode == 1 {
@@ -3194,6 +3223,9 @@ func compareTraceSelectionForWorld(panel int, worldX, worldY float64) (traceAnal
 }
 
 func compareTraceSelectionAt(panel, x, y int) (traceAnalysisSelection, error) {
+	if _, ok := profileCanvasPlotAt(panel); ok {
+		return profileCanvasSelectionAt(panel, x, y)
+	}
 	// A true 2-D line may not have usable Inline/Crossline headers. In that
 	// case the visible section is still a faithful original-trace-order image;
 	// map the click through the accepted load range instead of requiring a 3-D
@@ -3261,6 +3293,9 @@ func compareTraceSelectionAt(panel, x, y int) (traceAnalysisSelection, error) {
 }
 
 func comparePixelAtWorld(panel int, x, y float64) (int, int, bool) {
+	if _, ok := profileCanvasPlotAt(panel); ok {
+		return profileCanvasPixelAt(panel, x, y)
+	}
 	if profileCompareCompositeFrame() != nil {
 		return profileComparePixelAtWorld(x, y)
 	}
@@ -3360,68 +3395,6 @@ func showCompareTraceSelectionAt(panel, x, y int) {
 	showTraceAnalysisSelection(selection)
 }
 
-func addCompareAnnotation(kind, panel, x0, y0, x1, y1 int) {
-	wx0, wy0, ok0 := compareWorldAtPixel(panel, x0, y0)
-	wx1, wy1, ok1 := compareWorldAtPixel(panel, x1, y1)
-	if !ok0 || !ok1 {
-		return
-	}
-	if math.Abs(float64(x1-x0)) < 3 && math.Abs(float64(y1-y0)) < 3 {
-		return
-	}
-	compareAnnotations = append(compareAnnotations, compareAnnotation{Mode: compareMode, Kind: kind, Line: compareLineCoord, Source: compareAPath, Geometry: atomic.LoadInt64(&compareGeomGen),
-		X0: wx0, Y0: seismicPanelCanonicalSample(panel, wy0), X1: wx1, Y1: seismicPanelCanonicalSample(panel, wy1)})
-	invalidateCompareBase()
-}
-
-func drawCompareShape(hdc uintptr, kind, x0, y0, x1, y1 int, color uintptr) {
-	if x1 < x0 && kind != 2 {
-		x0, x1 = x1, x0
-	}
-	if y1 < y0 && kind != 2 {
-		y0, y1 = y1, y0
-	}
-	pen, _, _ := pCreatePen.Call(PS_SOLID, 2, uintptr(color))
-	old, _, _ := pSelectObject.Call(hdc, pen)
-	if kind == 0 {
-		drawLine(hdc, x0, y0, x1, y0)
-		drawLine(hdc, x1, y0, x1, y1)
-		drawLine(hdc, x1, y1, x0, y1)
-		drawLine(hdc, x0, y1, x0, y0)
-	} else if kind == 1 {
-		hollow, _, _ := pGetStockObject.Call(HOLLOW_BRUSH)
-		oldBrush, _, _ := pSelectObject.Call(hdc, hollow)
-		pEllipse.Call(hdc, uintptr(x0), uintptr(y0), uintptr(x1), uintptr(y1))
-		pSelectObject.Call(hdc, oldBrush)
-	} else {
-		drawLine(hdc, x0, y0, x1, y1)
-	}
-	pSelectObject.Call(hdc, old)
-	if pen != 0 {
-		pDeleteObject.Call(pen)
-	}
-}
-
-func paintCompareCommittedAnnotations(hdc uintptr) {
-	paintCompareCommittedAnnotationsOffset(hdc, 0)
-}
-
-func paintCompareCommittedAnnotationsOffset(hdc uintptr, dy int) {
-	colors := []uintptr{rgbRef(255, 0, 0), rgbRef(0, 180, 0), rgbRef(0, 180, 220)}
-	for _, a := range compareAnnotations {
-		if a.Mode != compareMode {
-			continue
-		}
-		for _, panel := range profileCompareVisiblePanels() {
-			x0, y0, o0 := comparePixelAtWorld(panel, a.X0, a.Y0)
-			x1, y1, o1 := comparePixelAtWorld(panel, a.X1, a.Y1)
-			if o0 && o1 {
-				drawCompareShape(hdc, a.Kind, x0, y0+dy, x1, y1+dy, colors[a.Kind%len(colors)])
-			}
-		}
-	}
-}
-
 func paintCompareTransientOverlays(hdc uintptr) {
 	// Dynamic overlays must never enter the toolbar/status area. In addition to
 	// narrow invalidation rectangles this clip protects against an old cursor
@@ -3443,7 +3416,6 @@ func paintCompareTransientOverlays(hdc uintptr) {
 	if savedDC != 0 {
 		defer pRestoreDC.Call(hdc, savedDC)
 	}
-	colors := []uintptr{rgbRef(255, 0, 0), rgbRef(0, 180, 0), rgbRef(0, 180, 220)}
 	if compareZoomDragging {
 		x0, x1 := compareZoomX0, compareZoomX1
 		y0, y1 := compareZoomY0, compareZoomY1
@@ -3472,11 +3444,9 @@ func paintCompareTransientOverlays(hdc uintptr) {
 			pDeleteObject.Call(pen)
 		}
 	}
-	if compareAnnotDragging {
-		kind := poststackAnnotationKind(compareTool)
-		if kind >= 0 {
-			drawCompareShape(hdc, kind, compareAnnotX0, compareAnnotY0, compareAnnotX1, compareAnnotY1, colors[kind%len(colors)])
-		}
+	annotationPaintTransient(hdc)
+	if attributePaintViewCrosshair(hdc) {
+		return
 	}
 	profilePaintPinnedPoint(hdc)
 	if compareCrosshairOn && compareCrosshairValid {
@@ -3512,6 +3482,10 @@ func updateCompareCrosshair(mx, my int) {
 		return
 	}
 	compareCrosshairWorldX, compareCrosshairWorldY = wx, seismicPanelCanonicalSample(panel, wy)
+	if _, ok := profileCanvasPlotAt(panel); ok {
+		compareCrosshairWorldY = wy
+		profileCanvas.hoverPanel = panel
+	}
 	compareCrosshairValid = true
 
 	// Status text is useful but does not need mouse-event frequency. Updating a
@@ -3529,7 +3503,9 @@ func updateCompareCrosshair(mx, my int) {
 		setText(cc.coordinates, pin)
 		return
 	}
-	if compareMode != 2 {
+	if _, ok := profileCanvasPlotAt(panel); ok {
+		setText(cc.coordinates, profileCanvasHover(panel, wx, wy))
+	} else if compareMode != 2 {
 		tm := seismicCompareTimeMS(panel, wy)
 		timeLabel := seismicDefaultTimeText(tm)
 		if _, ok := displayCommitted(compareHwnd, seismicCompareKey(panel)); ok {
@@ -3575,6 +3551,7 @@ func destroyCompareBaseCache() {
 }
 
 func drawCompareStaticScene(hdc uintptr) {
+	defer beginPoststackSceneTips(hdc)()
 	displayBeginPaint(compareHwnd)
 	r := clientRect(compareHwnd)
 	if compareAPath == "" {
@@ -3594,8 +3571,16 @@ func drawCompareStaticScene(hdc uintptr) {
 		drawStartCenter(hdc)
 		return
 	}
+	if attributeViewPaint(hdc, 0, true) {
+		annotationPaintCommitted(hdc, 0, false)
+		return
+	}
+	if profilePaintPhysicalCanvas(hdc, 0, true) {
+		annotationPaintCommitted(hdc, 0, false)
+		return
+	}
 	if profilePaintCompareComposite(hdc, 0, true) {
-		paintCompareCommittedAnnotations(hdc)
+		annotationPaintCommitted(hdc, 0, false)
 		return
 	}
 	panels := comparePanelRectsAll()
@@ -3630,7 +3615,7 @@ func drawCompareStaticScene(hdc uintptr) {
 			paintComparePlaceholder(hdc, panels[2], "差  A−B", "等待 A/B 剖面就绪", "两幅剖面加载完成后计算差值。")
 		}
 	}
-	paintCompareCommittedAnnotations(hdc)
+	annotationPaintCommitted(hdc, 0, false)
 }
 
 func compareBPlaceholderText(hasB, preparing, running, currentStatus bool, status string) (string, string) {
@@ -3766,7 +3751,7 @@ func paintCompare() {
 				// RcPaint is a bounding box of several crosshair strips only those
 				// strips are actually copied. No seismic raster is regenerated here.
 				pBitBlt.Call(hdc, uintptr(pr.Left), uintptr(pr.Top), uintptr(w), uintptr(h), compareBaseDC, uintptr(pr.Left), uintptr(pr.Top), SRCCOPY)
-				if !profilePaintPanPreview(hdc) {
+				if !attributePaintFitPan(hdc) && !profilePaintPanPreview(hdc) {
 					paintCompareTransientOverlays(hdc)
 				}
 			}
@@ -3786,6 +3771,12 @@ func comparePointInRect(x, y int, r RECT) bool {
 }
 
 func compareZoomRectForPanel(panel int) RECT {
+	if r, ok := attributeViewRect(panel); ok {
+		return r
+	}
+	if p, ok := profileCanvasPlotAt(panel); ok {
+		return p.plot
+	}
 	if profileCompareCompositeFrame() != nil && panel >= 0 && panel < 3 {
 		return profileCompareLayouts()[panel].Plot
 	}
@@ -3955,6 +3946,9 @@ func pSendMessageWCheck(h uintptr) bool {
 func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case 0x007b: // WM_CONTEXTMENU: copy full A/B path from the toolbar.
+		if annotationMenu(h, wParam, lParam, false) {
+			return 0
+		}
 		if showProfileNavigationMenu(h, wParam, lParam) {
 			return 0
 		}
@@ -3993,6 +3987,9 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				setText(cc.status, "Fit：调整窗口后按当前视图重新绘制。")
 			}
 		case ID_MARK:
+			if attributeOpenToolbarColor() {
+				return 0
+			}
 			if !displayOpenToolbarColor(h, seismicCompareKey(0)) {
 				pUpdateWindow.Call(h)
 				if !displayOpenToolbarColor(h, seismicCompareKey(0)) {
@@ -4014,6 +4011,10 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case ID_ABOUT:
 			message(compareHwnd, "About "+APP_NAME, APP_NAME+" v"+APP_VERSION+"\nSeismic Visualization, Reconstruction & Enhancement\n\nA-only: Inline / Crossline / Time Slice\nA+B: linked comparison / residual / spectrum\n\nProject: "+APP_PROJECT_URL+"\n\n"+licenseSummary(), MB_OK|MB_ICONINFORMATION)
 		case ID_COMPARE:
+			if attributeViewIsOpen() {
+				attributeSetViewOpen(false)
+				return 0
+			}
 			if compareAPath == "" {
 				pSendMessageW.Call(cc.compare, BM_SETCHECK, 0, 0)
 				message(compareHwnd, "比", "请先打开 A 数据。", MB_OK|MB_ICONINFORMATION)
@@ -4021,13 +4022,25 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 			setPoststackCompareWorkspace(pSendMessageWCheck(cc.compare))
 		case ID_VOLUME:
+			if attributeOpenVolume() {
+				return 0
+			}
 			if isPoststackArtifactResult(compareBPath) {
 				message(compareHwnd, "三维体", "算法结果是当前可见剖面，不是完整三维体。请先导出 SEG-Y，再单独打开。", MB_OK|MB_ICONINFORMATION)
 				return 0
 			}
 			showVolumeWindow()
 		case IDCMP_EXPORT:
-			startExportCurrentSection()
+			if attributeViewIsOpen() {
+				showAttributeDialog(h)
+				if d := activeAttributeDialog; d != nil && d.busy == nil {
+					d.export()
+				}
+			} else {
+				startExportCurrentSection()
+			}
+		case IDCMP_ATTRIBUTE:
+			showAttributeDialog(h)
 		case IDCMP_SPECTRUM:
 			showSpectrumWindow()
 		case IDCMP_TRACE_INSPECT:
@@ -4115,6 +4128,9 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				}
 			}
 		case IDCMP_REFRESH:
+			if attributeViewIsOpen() {
+				attributeResetNavigation()
+			}
 			compareZoomToggleValid = false
 			if compareTD == nil {
 				if compareAutoGeom {
@@ -4170,9 +4186,7 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case IDCMP_LINETOOL:
 			togglePoststackCompareTool(poststackToolLine)
 		case IDCMP_CLEARANN:
-			compareAnnotations = nil
-			invalidateCompareBase()
-			setText(cc.status, "已清除全部对比标注。")
+			annotationMenu(h, cc.clearAnn, ^uintptr(0), false)
 		case IDCMP_DIFF:
 			if !compareActiveB() {
 				pSendMessageW.Call(cc.diff, BM_SETCHECK, 0, 0)
@@ -4196,6 +4210,12 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case WM_KEYDOWN:
+		if annotationKeyboard(wParam) {
+			return 0
+		}
+		if attributeViewHold(wParam, true) {
+			return 0
+		}
 		if profileCompareCompositeShortcut(h, wParam) {
 			return 0
 		}
@@ -4203,7 +4223,7 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 		if wParam == VK_ESCAPE {
-			if profileCompareCompositeCancel(h) || profileCancelPan(true) {
+			if attributeCancelFitPan(true) || profileCompareCompositeCancel(h) || profileCancelPan(true) {
 				return 0
 			}
 		}
@@ -4211,8 +4231,22 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			setPoststackCompareTool(poststackToolIdle)
 			return 0
 		}
+		if wParam == VK_ESCAPE && attributeViewClearPin() {
+			return 0
+		}
+	case 0x0101: // WM_KEYUP
+		if attributeViewHold(wParam, false) {
+			return 0
+		}
 	case WM_LBUTTONDOWN:
 		mx, my := mousePoint(lParam)
+		if annotationBegin(mx, my) {
+			return 0
+		}
+		if wParam&8 != 0 && compareMode != 2 && poststackDoubleClickAction(wParam, profileComparePanelAtPixel(mx, my), compareTool) == poststackDoubleTrace {
+			// The first native click in Ctrl+double-click has no side effects.
+			return 0
+		}
 		if displayNavigationBegin(h, mx, my) {
 			return 0
 		}
@@ -4224,6 +4258,10 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 		}
 		if len(compareA.bgra) > 0 {
+			if attributeViewMapClick(mx, my) {
+				pSetFocus.Call(h)
+				return 0
+			}
 			if wParam&4 == 0 && profileCompareCompositePointer(h, msg, mx, my) {
 				return 0
 			}
@@ -4232,19 +4270,20 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				numericalExportActivePanel = panel
 				pSetFocus.Call(h)
 				if compareTool == poststackToolTrace {
+					if attributeViewPick(mx, my, true) {
+						return 0
+					}
 					showCompareTraceSelectionAt(panel, mx, my)
 					return 0
 				}
-				if poststackAnnotationKind(compareTool) >= 0 {
-					compareAnnotDragging = true
-					compareAnnotPanel = panel
-					compareAnnotX0, compareAnnotY0, compareAnnotX1, compareAnnotY1 = mx, my, mx, my
-				} else if compareTool == poststackToolZoom || (compareMode != 2 && compareTool == poststackToolIdle && wParam&4 != 0) {
+				if compareTool == poststackToolZoom || (compareMode != 2 && compareTool == poststackToolIdle && wParam&4 != 0) {
 					compareZoomDragging = true
 					compareZoomPanel = panel
 					compareZoomX0, compareZoomY0, compareZoomX1, compareZoomY1 = mx, my, mx, my
 				} else {
-					profileBeginPan(h, panel, mx, my)
+					if !attributeBeginFitPan(h, panel, mx, my) && !profileBeginPan(h, panel, mx, my) {
+						attributeViewPick(mx, my, false)
+					}
 					return 0
 				}
 				pSetCapture.Call(h)
@@ -4253,7 +4292,7 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 	case WM_LBUTTONDBLCLK:
 		mx, my := mousePoint(lParam)
-		if profilePanSuppressDoubleClick(h, mx, my) {
+		if annotationDoubleClick(mx, my) {
 			return 0
 		}
 		if displayNavigationDoubleClick(h, mx, my) {
@@ -4262,14 +4301,33 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		if displaySurfaceClick(h, mx, my, false) {
 			return 0
 		}
-		if compareTool == poststackToolTrace || poststackAnnotationKind(compareTool) >= 0 {
+		if profilePanSuppressDoubleClick(h, mx, my) {
 			return 0
 		}
-		if profileComparePanelAtPixel(mx, my) >= 0 {
+		panel := profileComparePanelAtPixel(mx, my)
+		if compareMode == 2 && panel >= 0 && compareTool != poststackToolTrace && poststackAnnotationKind(compareTool) < 0 {
 			toggleCompareZoomSnapshot()
 			return 0
 		}
+		if compareMode != 2 {
+			switch poststackDoubleClickAction(wParam, panel, compareTool) {
+			case poststackDoubleTrace:
+				if !attributeViewPick(mx, my, true) {
+					showCompareTraceSelectionAt(panel, mx, my)
+				}
+				return 0
+			case poststackDoubleReset:
+				pSendMessageW.Call(h, WM_COMMAND, ID_ORIGIN, 0)
+				return 0
+			}
+		}
 	case WM_MOUSEWHEEL:
+		if annotationGestureActive() {
+			return 0
+		}
+		if attributeViewMapWheel(h, wParam, lParam) || attributeFitWheel(h, wParam, lParam) {
+			return 0
+		}
 		if profileWheelZoom(h, wParam, lParam) {
 			return 0
 		}
@@ -4300,21 +4358,28 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			// even with the optional filtered-view pan gesture available.
 		}
 		x, y := mousePoint(lParam)
+		if annotationMenuAtPlot(h, lParam) {
+			return 0
+		}
 		if displaySurfaceClick(h, x, y, true) {
 			return 0
 		}
 	case 0x0215: // WM_CAPTURECHANGED
+		attributeCancelFitPan(false)
 		displayNavigationCancel(h)
 		profileCancelPan(false)
 		profileCompareCompositeCancel(h)
 		cancelPoststackCompareToolDrag(false)
 	case 0x001F: // WM_CANCELMODE
+		attributeCancelFitPan(true)
 		displayNavigationCancel(h)
 		profileCancelPan(true)
 		profileCompareCompositeCancel(h)
 		cancelPoststackCompareToolDrag(true)
 	case 0x0006: // WM_ACTIVATE
 		if uint16(wParam) == 0 {
+			attributeViewHold(attributeHoldKey, false)
+			attributeCancelFitPan(true)
 			displayNavigationCancel(h)
 			profileCancelPan(true)
 			profileCompareCompositeCancel(h)
@@ -4322,10 +4387,13 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 	case WM_MOUSEMOVE:
 		mx, my := mousePoint(lParam)
-		if profileCompareCompositePointer(h, msg, mx, my) || profileMovePan(mx, my) {
+		if annotationMove(mx, my) {
 			return 0
 		}
-		if displayNavigationMove(h, mx, my) || (!compareZoomDragging && !compareAnnotDragging && !compareFilterPanDragging && displayNavigationHover(h, mx, my)) {
+		if attributeMoveFitPan(mx, my) || profileCompareCompositePointer(h, msg, mx, my) || profileMovePan(mx, my) {
+			return 0
+		}
+		if displayNavigationMove(h, mx, my) || (!compareZoomDragging && !compareFilterPanDragging && displayNavigationHover(h, mx, my)) {
 			if compareCrosshairValid {
 				compareCrosshairValid = false
 				invalidateCompareCrosshairAt(compareCrosshairWorldX, compareCrosshairWorldY)
@@ -4336,17 +4404,12 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			updateStartHomeHover(mx, my)
 			return 0
 		}
-		oldValid, oldX, oldY := compareCrosshairValid, compareCrosshairWorldX, compareCrosshairWorldY
-		updateCompareCrosshair(mx, my)
-		invalidateCompareCrosshairTransition(oldValid, oldX, oldY, compareCrosshairValid, compareCrosshairWorldX, compareCrosshairWorldY)
-		if compareAnnotDragging {
-			r := compareZoomRectForPanel(compareAnnotPanel)
-			compareAnnotX1 = clampInt(mx, int(r.Left), int(r.Right)-1)
-			compareAnnotY1 = clampInt(my, int(r.Top), int(r.Bottom)-1)
-			// Dragging is less frequent than passive hover; redraw the overlay
-			// against the cached static scene, without regenerating seismic data.
-			invalidateCompareOverlayAll()
-			return 0
+		if attributeViewIsOpen() && compareMode != 2 {
+			attributeViewMouseMoved(mx, my)
+		} else {
+			oldValid, oldX, oldY := compareCrosshairValid, compareCrosshairWorldX, compareCrosshairWorldY
+			updateCompareCrosshair(mx, my)
+			invalidateCompareCrosshairTransition(oldValid, oldX, oldY, compareCrosshairValid, compareCrosshairWorldX, compareCrosshairWorldY)
 		}
 		if compareZoomDragging {
 			r := profileBoxRect(compareZoomPanel)
@@ -4360,28 +4423,26 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case WM_LBUTTONUP:
 		mx, my := mousePoint(lParam)
+		if annotationEnd(mx, my) {
+			return 0
+		}
+		if attributeEndFitPan(mx, my) {
+			return 0
+		}
 		if displayNavigationEnd(h, mx, my) {
 			return 0
 		}
+		pinClick := profileDragging != nil && !profileDragging.active && absInt(mx-profileDragging.x0) < profileDragging.threshold && absInt(my-profileDragging.y0) < profileDragging.threshold
 		if profileCompareCompositePointer(h, msg, mx, my) || profileEndPan(mx, my) {
+			if pinClick {
+				attributeViewPick(mx, my, false)
+			}
 			return 0
 		}
 		if compareAPath == "" && startHomePressed >= 0 {
 			mx, my := mousePoint(lParam)
 			pReleaseCapture.Call()
 			endStartHomePress(mx, my)
-			return 0
-		}
-		if compareAnnotDragging {
-			mx, my := mousePoint(lParam)
-			r := compareZoomRectForPanel(compareAnnotPanel)
-			compareAnnotX1 = clampInt(mx, int(r.Left), int(r.Right)-1)
-			compareAnnotY1 = clampInt(my, int(r.Top), int(r.Bottom)-1)
-			compareAnnotDragging = false
-			pReleaseCapture.Call()
-			if kind := poststackAnnotationKind(compareTool); kind >= 0 {
-				addCompareAnnotation(kind, compareAnnotPanel, compareAnnotX0, compareAnnotY0, compareAnnotX1, compareAnnotY1)
-			}
 			return 0
 		}
 		if compareZoomDragging {
@@ -4393,10 +4454,15 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			pReleaseCapture.Call()
 			x0, y0, x1, y1 := compareZoomX0, compareZoomY0, compareZoomX1, compareZoomY1
 			invalidateCompareOverlayAll()
-			applyCompareZoom(compareZoomPanel, x0, y0, x1, y1)
+			if !attributeFitBoxZoom(compareZoomPanel, x0, y0, x1, y1) {
+				applyCompareZoom(compareZoomPanel, x0, y0, x1, y1)
+			}
 			return 0
 		}
 	case WM_HSCROLL:
+		if profileHandleFixedScroll(h, false, wParam, lParam) {
+			return 0
+		}
 		if profileCompareOpacityScroll(lParam) {
 			return 0
 		}
@@ -4405,6 +4471,13 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			startLoadComparePosition(int(int32(pos)))
 			return 0
 		}
+	case profileScrollVertical:
+		if profileHandleFixedScroll(h, true, wParam, lParam) {
+			return 0
+		}
+	case attributeMapLineReady:
+		attributeReceiveMapProjection(h, wParam)
+		return 0
 	case WM_COMPARE_PROGRESS:
 		setCompareProgress(int(wParam), true)
 		return 0
@@ -4442,6 +4515,9 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case profileResizeMessage:
 		profileApplyPhysicalResize(h, wParam)
 		return 0
+	case profileCanvasReady:
+		handleProfileCanvasReady(h, wParam)
+		return 0
 	case 0x0113: // WM_TIMER
 		if wParam == viewFilterTimer {
 			runScheduledViewFilter()
@@ -4459,6 +4535,7 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case WM_SIZE:
+		attributeCancelFitPan(true)
 		displayNavigationCancel(h)
 		profileCancelPan(true)
 		profileSchedulePhysicalResize(h)
@@ -4468,6 +4545,7 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		layoutComparePathLabels()
 		layoutCompareStatusProgress()
+		attributeRefreshViewControls()
 		layoutCompareWelcomeControls()
 		// Panel geometry changes with the client size, so rebuild the static
 		// bitmap once. Subsequent mouse hover again uses strip-only restores.
@@ -4509,6 +4587,8 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case WM_PAINT:
 		paintCompare()
+		profileSyncFixedScrollbars()
+		profileCanvasRefreshScrolledReadout()
 		return 0
 	case WM_CLOSE:
 		if requestPoststackCompareClose(h) {
@@ -4518,6 +4598,9 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		pDestroyWindow.Call(h)
 		return 0
 	case WM_DESTROY:
+		attributeCloseForNewA()
+		profileClosePhysicalCanvas(h)
+		profileFixedCloseScrollbars(h)
 		profileCompareClose()
 		closeNumericalCompareExport()
 		closeCompareGeometryDialog()
@@ -4553,7 +4636,7 @@ func compareWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		compareShowDiff = false
 		compareWorkspaceActive = false
 		compareAutoGeom = false
-		compareAnnotations = nil
+		annotationReset()
 		compareCrosshairValid = false
 		atomic.StoreInt32(&compareBusyCount, 0)
 		// This workspace is the visible application root in v1.2. Closing it

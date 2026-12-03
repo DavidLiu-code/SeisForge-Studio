@@ -307,7 +307,7 @@ func displayEditorClearGradientHover(w *displayEditor) {
 }
 
 func displayEditorGradientDeleteKey(w *displayEditor, focus uintptr) bool {
-	if focus == 0 || focus != w.body || !w.pageColor || w.section != displayPageGradient || displayEditorColorRangeLocked(w) {
+	if focus == 0 || focus != w.body || w.profileSize || !w.pageColor || w.section != displayPageGradient || displayEditorColorRangeLocked(w) {
 		return false
 	}
 	return displayEditorGradientCommand(w, deDelete, 0)

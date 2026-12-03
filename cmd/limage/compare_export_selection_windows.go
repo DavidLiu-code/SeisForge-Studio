@@ -98,6 +98,9 @@ type compareExportPlan struct {
 func numericExportKey() viewFilterKey {
 	k := viewFilterCurrentKey()
 	k.render = 0 // palette, DPI and raster geometry do not identify data
+	if x0, x1, first, last, ok := profileCanvasFirstLast(profileCanvasVisiblePanel()); ok {
+		k.x0, k.x1, k.first, k.last = math.Float64bits(x0), math.Float64bits(x1), first, last
+	}
 	return k
 }
 
@@ -109,6 +112,10 @@ func captureNumericalCompareExport() (compareExportCapture, error) {
 	}
 	if c.key.mode == 2 {
 		return c, errors.New("Time Slice 是平面切片；请切换到 Inline 或 Crossline 后导出时间剖面")
+	}
+	fixed := profileCanvasNumericExportFrame()
+	if profilePhysicalActive() && fixed == nil {
+		return c, errors.New("请等待固定比例剖面加载完成后再导出")
 	}
 	c.hasGeometry, c.traceOrder = compareDifferenceGeometryKnown(d), d.traceOrderFallback
 	c.axis, c.axisUnits = "Inline", "Crossline"
@@ -167,6 +174,9 @@ func captureNumericalCompareExport() (compareExportCapture, error) {
 	if err != nil {
 		return c, err
 	}
+	if fixed != nil {
+		origin = fixed.rows[0].originUS
+	}
 	c.actualLine = line
 	lo, hi := max(0, c.key.first), c.key.last
 	if hi < 0 {
@@ -175,14 +185,15 @@ func captureNumericalCompareExport() (compareExportCapture, error) {
 	hi = min(hi, c.sources[0].samples-1)
 	t := func(sample int) float64 { return float64(origin) + float64(sample)*float64(c.sources[0].dt) }
 	c.spatial = compareExportBounds{math.Float64frombits(c.key.x0), math.Float64frombits(c.key.x1), t(lo), t(hi)}
-	for i := len(compareAnnotations) - 1; i >= 0; i-- {
-		a := compareAnnotations[i]
-		if a.Mode == c.key.mode && a.Kind == 0 && a.Line == line && a.Source == c.key.a && a.Geometry == c.key.geometry {
-			c.rectangle = &compareExportBounds{min(a.X0, a.X1), max(a.X0, a.X1), tFloat(origin, c.sources[0].dt, min(a.Y0, a.Y1)), tFloat(origin, c.sources[0].dt, max(a.Y0, a.Y1))}
-			break
+	scope := annotationScopeNow()
+	if scope.Line == line {
+		if bounds, ok := annotationLastRectangle(scope, annotationPanelRole(numericalExportActivePanel)); ok {
+			c.rectangle = &bounds
 		}
 	}
-	if frame := viewFilter.frame; frame != nil {
+	if fixed != nil {
+		c.frame = fixed
+	} else if frame := viewFilter.frame; frame != nil {
 		k := frame.key
 		k.render = 0
 		if k == c.key && frame.settings == c.settings {
@@ -258,10 +269,6 @@ func compareExportSourceFormat(f *segy.File, source compareExportSource) int {
 	}
 	defer input.Close()
 	return input.Info.FormatCode
-}
-
-func tFloat(origin int64, dt int, sample float64) float64 {
-	return float64(origin) + float64(dt)*sample
 }
 
 func compareExportLineTraces(c compareExportCapture, side, scope int, bounds compareExportBounds) ([]int64, []int32, int32, error) {
@@ -476,70 +483,62 @@ func planNumericalCompareExport(ctx context.Context, c compareExportCapture, q c
 			return p, err
 		}
 		row := compareExportRow{pick: pair[p.headerSide]}
-		var origin [2]int64
-		var n [2]int
+		var clocks [2]segy.TraceSampleClock
 		for i, f := range files {
 			if f == nil {
 				continue
 			}
 			id := pair[i].trace
-			hdr, err := f.ReadTraceHeader(id)
+			clock, err := f.ExportTraceSampleClock(id)
 			if err != nil {
 				return p, err
 			}
-			origin[i], err = f.TraceTimeOriginUS(id)
-			if err != nil {
-				return p, err
-			}
-			n[i] = f.Info.SamplesPerTrace
-			if hdr.SampleCount > 0 {
-				n[i] = min(n[i], hdr.SampleCount)
-			}
-			if hdr.SampleIntervalUS != 0 && hdr.SampleIntervalUS != p.dt {
+			if clock.IntervalUS != p.dt {
 				return p, fmt.Errorf("%c 道 %d 的头内采样间隔不同，不能写成固定采样轴", 'A'+i, id+1)
 			}
+			clocks[i] = clock
 			row.trace[i].Trace = id
 		}
 		s := p.headerSide
-		left, right := origin[s], origin[s]+int64(n[s]-1)*int64(p.dt)
+		var other *segy.TraceSampleClock
 		if q.kind == compareExportDifference {
-			if (origin[0]-origin[1])%int64(p.dt) != 0 {
-				return p, fmt.Errorf("A/B 的真实时间起点未对齐到同一采样网格（A 道 %d）", pair[0].trace+1)
-			}
-			left, right = max(left, origin[1]), min(right, origin[1]+int64(n[1]-1)*int64(p.dt))
+			other = &clocks[1]
 		}
-		if left > right {
-			continue
-		}
-		timeMin, timeMax := float64(left), float64(right)
+		timeMin, timeMax := float64(clocks[s].OriginUS), float64(clocks[s].OriginUS+int64(clocks[s].SampleCount-1)*int64(p.dt))
 		if rangeRestricted {
-			timeMin, timeMax = max(timeMin, bounds.t0), min(timeMax, bounds.t1)
+			timeMin, timeMax = bounds.t0, bounds.t1
 		}
-		first, last, ok := segy.ExportTimeIndices(timeMin, timeMax, origin[s], p.dt, n[s])
+		win, ok, err := segy.AlignExportTimeWindow(timeMin, timeMax, clocks[s], other)
+		if err != nil {
+			return p, fmt.Errorf("道 %d 的真实时间轴不兼容：%w", row.pick.trace+1, err)
+		}
 		if !ok {
 			continue
 		}
-		start, end := origin[s]+int64(first)*int64(p.dt), origin[s]+int64(last)*int64(p.dt)
+		start, end := win.StartUS, win.EndUS
 		if start%1000 != 0 || start/1000 < math.MinInt16 || start/1000 > math.MaxInt16 {
 			return p, fmt.Errorf("道 %d 的 %.9g ms 无法用 SEG-Y Delay 精确表示；请选择可表示的起点", row.pick.trace+1, float64(start)/1000)
+		}
+		row.trace[s].First = win.FirstA
+		if other != nil {
+			row.trace[1].First = win.FirstB
 		}
 		for i, f := range files {
 			if f == nil {
 				continue
 			}
-			row.trace[i].First = int((start - origin[i]) / int64(p.dt))
 			if q.effective && c.settings[i].Enabled {
 				if c.frame == nil {
 					return p, fmt.Errorf("%c 的当前滤波结果尚未就绪；请等待并重新打开导出", 'A'+i)
 				}
 				r := &c.frame.rows[i]
 				a := row.trace[i]
-				if _, err := r.read(a.Trace, a.First, a.First+last-first); err != nil {
+				if _, err := r.read(a.Trace, a.First, a.First+win.Samples-1); err != nil {
 					return p, fmt.Errorf("%c 的已缓存处理结果不覆盖请求范围。请生成对应范围的结果、缩小范围，或明确选择基础数据", 'A'+i)
 				}
 			}
 		}
-		ns := last - first + 1
+		ns := win.Samples
 		if p.samples == 0 {
 			p.samples = ns
 		} else if p.samples != ns {

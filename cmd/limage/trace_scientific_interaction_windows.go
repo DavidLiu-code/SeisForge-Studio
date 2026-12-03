@@ -41,10 +41,27 @@ type traceScientificBoxDrag struct {
 	spectrum, linear bool
 }
 
-var traceScientificBox traceScientificBoxDrag
+type traceScientificPanDrag struct {
+	owner    uintptr
+	plot     traceScientificBounds
+	start    traceScientificPoint
+	axis     displaycore.Axis
+	spectrum bool
+	started  bool
+	original traceScientificViewport
+}
+
+var (
+	traceScientificBox traceScientificBoxDrag
+	traceScientificPan traceScientificPanDrag
+)
+
+func (d traceScientificBoxDrag) boundedEnd(p traceScientificPoint) traceScientificPoint {
+	return traceScientificPoint{max(d.plot.l, min(p.x, d.plot.r)), max(d.plot.t, min(p.y, d.plot.b))}
+}
 
 func (d traceScientificBoxDrag) rectangle(threshold float64) (traceScientificBounds, bool) {
-	end := traceScientificPoint{max(d.plot.l, min(d.end.x, d.plot.r)), max(d.plot.t, min(d.end.y, d.plot.b))}
+	end := d.boundedEnd(d.end)
 	r := traceScientificBounds{min(d.start.x, end.x), min(d.start.y, end.y), max(d.start.x, end.x), max(d.start.y, end.y)}
 	return r, r.width() >= threshold && r.height() >= threshold
 }
@@ -71,32 +88,89 @@ func (d traceScientificBoxDrag) ranges(threshold float64) (displaycore.Range, di
 	return xRange, yRange, xRange.Valid() && yRange.Valid()
 }
 
-func traceScientificCancelBox(h uintptr, release bool) bool {
-	if h == 0 || traceScientificBox.owner != h {
-		return false
+func traceScientificGestureThreshold(h uintptr) float64 {
+	return float64(displayPixelDIP(5, displayDPI(h)))
+}
+
+func traceScientificBoxDirty(h uintptr, d traceScientificBoxDrag) RECT {
+	if d.owner != h || h == 0 {
+		return RECT{}
 	}
-	traceScientificBox = traceScientificBoxDrag{}
-	if release {
+	if r, ok := d.rectangle(traceScientificGestureThreshold(h)); ok {
+		area := traceScientificAxisRECT(r, 0, traceScientificContentTop)
+		// Tint border is inclusive; allow a small pad for the edge.
+		return RECT{area.Left - 2, area.Top - 2, area.Right + 2, area.Bottom + 2}
+	}
+	return RECT{}
+}
+
+func traceScientificInvalidateBox(h uintptr, before, after traceScientificBoxDrag) {
+	a, b := traceScientificBoxDirty(h, before), traceScientificBoxDirty(h, after)
+	if a == b {
+		return
+	}
+	if a == (RECT{}) {
+		a = b
+	} else if b != (RECT{}) {
+		a = RECT{min(a.Left, b.Left), min(a.Top, b.Top), max(a.Right, b.Right), max(a.Bottom, b.Bottom)}
+	}
+	traceScientificRequestPaint(h, a)
+}
+
+func traceScientificReleaseCapture(h uintptr) {
+	if capture, _, _ := displayGetCapture.Call(); capture == h {
 		pReleaseCapture.Call()
 	}
-	pInvalidateRect.Call(h, 0, 0)
+}
+
+func traceScientificCancelGesture(h uintptr, release bool) bool {
+	if h == 0 || (traceScientificBox.owner != h && traceScientificPan.owner != h) {
+		return false
+	}
+	if traceScientificBox.owner == h {
+		before := traceScientificBox
+		traceScientificBox = traceScientificBoxDrag{}
+		traceScientificInvalidateBox(h, before, traceScientificBox)
+	}
+	if traceScientificPan.owner == h {
+		traceScientificPan = traceScientificPanDrag{}
+	}
+	if release {
+		// WM_CAPTURECHANGED may be sent synchronously. Clear our state
+		// first, and never release another control's newly acquired capture.
+		traceScientificReleaseCapture(h)
+	}
 	return true
 }
 
-func traceScientificMouseBox(h uintptr, msg uint32, p traceScientificPoint) bool {
+func traceScientificCommitViewport(h uintptr, z traceScientificViewport) {
+	if z != traceScientificStyle.zoom {
+		traceScientificStyle.zoom = z
+		traceGraphCounters.viewChanges++
+		traceScientificInvalidateGraph(h)
+	}
+}
+
+func traceScientificMouseBox(h uintptr, msg uint32, buttons uintptr, p traceScientificPoint) bool {
 	if traceScientificBox.owner == h {
 		switch msg {
 		case WM_MOUSEMOVE:
-			traceScientificBox.end = p
-			pInvalidateRect.Call(h, 0, 0)
+			if buttons&1 == 0 { // MK_LBUTTON: real mouse-up may be lost outside Windows
+				return traceScientificCancelGesture(h, true)
+			}
+			before := traceScientificBox
+			if p = before.boundedEnd(p); p != before.end {
+				traceScientificBox.end = p
+				traceScientificInvalidateBox(h, before, traceScientificBox)
+			}
 			return true
 		case WM_LBUTTONUP:
 			d := traceScientificBox
 			d.end = p
-			traceScientificCancelBox(h, true)
-			threshold := float64(displayPixelDIP(5, displayDPI(h)))
+			traceScientificCancelGesture(h, true)
+			threshold := traceScientificGestureThreshold(h)
 			if a, b, ok := d.ranges(threshold); ok {
-				z := &traceScientificStyle.zoom
+				z := traceScientificStyle.zoom
 				if !d.spectrum {
 					z.waveX, z.waveY = a, b
 				} else {
@@ -107,11 +181,14 @@ func traceScientificMouseBox(h uintptr, msg uint32, p traceScientificPoint) bool
 						z.specDB = b
 					}
 				}
+				traceScientificCommitViewport(h, z)
 			}
+			return true
+		case WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MOUSEWHEEL:
 			return true
 		}
 	}
-	if msg != WM_LBUTTONDOWN || traceScientificDrag.active {
+	if msg != WM_LBUTTONDOWN || traceScientificPan.owner != 0 {
 		return false
 	}
 	scene := traceScientificActiveScene
@@ -126,22 +203,57 @@ func traceScientificMouseBox(h uintptr, msg uint32, p traceScientificPoint) bool
 		if spec {
 			which = 1
 		}
-		traceScientificBox = traceScientificBoxDrag{owner: h, plot: r, start: p, end: p, axes: scene.effectiveAxes[which], spectrum: spec, linear: scene.linearSpectrum}
 		pSetFocus.Call(h)
+		traceScientificBox = traceScientificBoxDrag{owner: h, plot: r, start: p, end: p, axes: scene.effectiveAxes[which], spectrum: spec, linear: scene.linearSpectrum}
 		pSetCapture.Call(h)
 		return true
 	}
 	return false
 }
 
-func paintTraceScientificBox(h, hdc uintptr, top int) {
+func traceScientificBoxPixels(h uintptr) (RECT, bool) {
 	if traceScientificBox.owner != h {
+		return RECT{}, false
+	}
+	r, visible := traceScientificBox.rectangle(traceScientificGestureThreshold(h))
+	return traceScientificAxisRECT(r, 0, traceScientificContentTop), visible
+}
+
+func (d *traceScientificPanDrag) apply(h uintptr, p traceScientificPoint) {
+	axis, span, motion, pixels := d.axis, d.axis.View.Max-d.axis.View.Min, d.start.x-p.x, d.plot.width()
+	reverse := axis.Reverse
+	if !d.spectrum {
+		motion, pixels = d.start.y-p.y, d.plot.height()
+		// A downward positive-time axis moves in the opposite direction
+		// to a conventional upward ordinate when the axis is reversed.
+		reverse = axis.Down == axis.Reverse
+	}
+	if (!d.started && math.Abs(motion) < traceScientificGestureThreshold(h)) || pixels <= 0 || !axis.View.Valid() {
 		return
 	}
-	if r, visible := traceScientificBox.rectangle(float64(displayPixelDIP(5, displayDPI(h)))); visible {
-		pixels := RECT{Left: int32(math.Round(r.l)), Top: int32(math.Round(r.t)) + int32(top), Right: int32(math.Round(r.r)), Bottom: int32(math.Round(r.b)) + int32(top)}
-		traceScientificTint(hdc, pixels, uint32(rgbRef(36, 107, 177)))
+	d.started = true
+	if motion == 0 {
+		traceScientificCommitViewport(h, d.original)
+		return
 	}
+	if reverse {
+		motion = -motion
+	}
+	lo := axis.View.Min + motion/pixels*span
+	if d.spectrum {
+		lo = max(0, lo)
+	}
+	rangeNew := displaycore.Range{Min: lo, Max: lo + span}
+	if !rangeNew.Valid() {
+		return
+	}
+	z := traceScientificStyle.zoom
+	if d.spectrum {
+		z.specX = rangeNew
+	} else {
+		z.waveY = rangeNew
+	}
+	traceScientificCommitViewport(h, z)
 }
 
 func traceScientificCurveMenu() {

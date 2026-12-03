@@ -37,6 +37,7 @@ type traceAnalysisTarget struct {
 // Reader handles so every analysis task owns an independent SEG-Y lifetime.
 type traceAnalysisSelection struct {
 	Targets           []traceAnalysisTarget
+	Attribute         *traceAttributePresentation // immutable attribute data for this single trace
 	Difference        bool
 	Context           string
 	FromPoststackView bool

@@ -59,6 +59,7 @@ const (
 	traceLVMInsertItemW          = 0x104D
 	traceLVMSetItemW             = 0x104C
 	traceLVMInsertColumnW        = 0x1061
+	traceLVMSetColumnW           = 0x1060
 	traceLVSReport               = 0x0001
 	traceLVSSingleSel            = 0x0004
 	traceLVSShowSelAlways        = 0x0008
@@ -572,6 +573,7 @@ func startTraceAnalysisLoadInScope(scope traceAnalysisScope, draft bool) {
 	if traceAnalysisHwnd == 0 || (len(traceAnalysisSelectionCurrent.Targets) == 0 && traceAnalysisSelectionCurrent.Anchor.Owner == 0) {
 		return
 	}
+	traceScientificCancelGesture(traceAnalysisHwnd, true)
 	if traceAnalysisCancel != nil {
 		traceAnalysisCancel()
 	}
@@ -641,7 +643,7 @@ func buildTraceAnalysisResultContext(ctx context.Context, generation int64, sele
 		if ctx.Err() != nil {
 			return nil
 		}
-		fileResult := readTraceAnalysisTargetContext(ctx, target, useFull, selection.Anchor.Owner != 0)
+		fileResult := readTraceAnalysisTargetContext(ctx, target, useFull, selection.Anchor.Owner != 0 || selection.Attribute != nil)
 		if selection.Anchor.Owner == 0 {
 			computeLegacyTraceStats(&fileResult)
 		}
@@ -811,6 +813,7 @@ func readTraceAnalysisTargetContext(ctx context.Context, target traceAnalysisTar
 		result.samples = target.FrozenSamples
 	} else if target.IsFiltered {
 		var whole []float64
+		traceGraphFileReads.Add(1)
 		whole, err = reader.ReadTraceWindow(target.Trace, 0, count-1)
 		if err == nil {
 			result.samples, err = poststack.FilterTraceWindow(ctx, whole, dt, target.Bandpass, start, end)
@@ -821,6 +824,7 @@ func readTraceAnalysisTargetContext(ctx context.Context, target traceAnalysisTar
 			err = fmt.Errorf("完整道不在已滤波的显示窗内；请选择「当前可见」")
 		}
 	} else {
+		traceGraphFileReads.Add(1)
 		result.samples, err = reader.ReadTraceWindow(target.Trace, start, end)
 	}
 	if err != nil {
@@ -877,6 +881,7 @@ func handleTraceAnalysisReady(generation int64) {
 		}
 		traceAnalysisSetScopeFeedback("", "")
 	}
+	traceScientificCancelGesture(traceAnalysisHwnd, true)
 	if previous := traceAnalysisCurrent; previous != nil && previous.selection.Window != result.selection.Window &&
 		(previous.selection.Window.mode == traceAnalysisManual || result.selection.Window.mode == traceAnalysisManual) {
 		traceScientificResetTimeView()
@@ -1232,6 +1237,10 @@ func copyTraceAnalysisPage() {
 }
 
 func changeTraceAnalysisTrace(delta int64, fromEdit bool) {
+	if a := traceAnalysisSelectionCurrent.Attribute; a != nil {
+		changeAttributeTrace(a, delta, fromEdit)
+		return
+	}
 	if traceAnalysisSelectionCurrent.Anchor.Owner != 0 {
 		changeScientificTrace(delta, fromEdit)
 		return
@@ -1346,39 +1355,49 @@ func buildTraceWaveformSegments(curve traceAnalysisSeries, timeMinUS, timeMaxUS 
 }
 
 func paintTraceAnalysis() {
-	displayBeginPaint(traceAnalysisHwnd)
+	h := traceAnalysisHwnd
 	var ps PAINTSTRUCT
-	hdc, _, _ := pBeginPaint.Call(traceAnalysisHwnd, uintptr(unsafe.Pointer(&ps)))
-	defer pEndPaint.Call(traceAnalysisHwnd, uintptr(unsafe.Pointer(&ps)))
-	client := clientRect(traceAnalysisHwnd)
+	hdc, _, _ := pBeginPaint.Call(h, uintptr(unsafe.Pointer(&ps)))
+	defer pEndPaint.Call(h, uintptr(unsafe.Pointer(&ps)))
+	client := clientRect(h)
+	dirty, ok := traceScientificIntersect(ps.RcPaint, client)
+	if hdc == 0 || !ok {
+		return
+	}
 	white, _, _ := pGetStockObject.Call(WHITE_BRUSH)
-	pFillRect.Call(hdc, uintptr(unsafe.Pointer(&client)), white)
-	if hFont != 0 {
-		old, _, _ := pSelectObject.Call(hdc, hFont)
-		defer pSelectObject.Call(hdc, old)
-	}
-	pSetBkMode.Call(hdc, TRANSPARENT)
+	top := min(client.Bottom, max(client.Top, int32(traceScientificContentTop)))
 	if traceAnalysisPage != 2 {
+		displayBeginPaint(h)
+		traceScientificDropGraph()
+		pFillRect.Call(hdc, uintptr(unsafe.Pointer(&dirty)), white)
 		return
 	}
-	w, h := rectWH(client)
-	top := traceScientificContentTop
 	if traceAnalysisCurrent == nil {
-		drawAxisText(hdc, "正在读取所选单道…", 16, top+18, w-16, top+50, DT_CENTER)
+		displayBeginPaint(h)
+		traceScientificDropGraph()
+		pFillRect.Call(hdc, uintptr(unsafe.Pointer(&dirty)), white)
+		if hFont != 0 {
+			old, _, _ := pSelectObject.Call(hdc, hFont)
+			defer pSelectObject.Call(hdc, old)
+		}
+		pSetBkMode.Call(hdc, TRANSPARENT)
+		drawAxisText(hdc, "正在读取所选单道…", 16, int(top)+18, int(client.Right)-16, int(top)+50, DT_CENTER)
 		return
 	}
-	if h > top {
-		traceScientificActiveScene = traceScientificPlotScene(w, h-top, traceAnalysisCurrent, traceScientificOptions(traceAnalysisCurrent))
-		traceScientificActiveScene.registerAxes(traceAnalysisHwnd, 0, top)
-		traceScientificActiveScene.paint(hdc, 0, top)
-		paintTraceScientificBox(traceAnalysisHwnd, hdc, top)
+	// The HWND clip excludes native controls. Do not blank the graph before
+	// presenting it: its cached pixels and transient selection are composed
+	// in memory and copied once, only for the current invalid region.
+	if chrome, ok := traceScientificIntersect(dirty, RECT{client.Left, client.Top, client.Right, top}); ok {
+		pFillRect.Call(hdc, uintptr(unsafe.Pointer(&chrome)), white)
 	}
+	traceScientificPresentGraph(h, hdc, RECT{client.Left, top, client.Right, client.Bottom}, dirty)
 }
 
 func traceAnalysisWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case WM_CREATE:
 		traceAnalysisHwnd = h
+		traceGraphCounters = struct{ paint, builds, viewChanges uint64 }{}
 		createTraceAnalysisUI()
 		return 0
 	case WM_COMMAND:
@@ -1438,9 +1457,12 @@ func traceAnalysisWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr
 		if lParam != 0 {
 			header := (*NMHDR)(unsafe.Pointer(lParam))
 			if header.IdFrom == IDTRACE_TABS && header.Code == TCN_SELCHANGE {
-				traceScientificCancelBox(h, true)
+				traceScientificCancelGesture(h, true)
 				selected, _, _ := pSendMessageW.Call(traceAnalysisUI.tabs, TCM_GETCURSEL, 0, 0)
 				traceAnalysisPage = clampInt(int(selected), 0, 3)
+				if traceAnalysisPage != 2 {
+					traceScientificDropGraph()
+				}
 				updateTraceAnalysisPageVisibility()
 				return 0
 			}
@@ -1456,19 +1478,23 @@ func traceAnalysisWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr
 		handleTraceAnalysisReady(int64(wParam))
 		return 0
 	case WM_SIZE:
-		traceScientificCancelBox(h, true)
+		traceScientificCancelGesture(h, true)
+		if wParam == 1 { // SIZE_MINIMIZED
+			traceScientificDropGraph()
+		}
 		layoutTraceAnalysis()
 		pInvalidateRect.Call(h, 0, 0)
 		return 0
 	case 0x0006: // WM_ACTIVATE
 		if wParam&0xffff == 0 { // WA_INACTIVE
-			traceScientificCancelBox(h, true)
+			traceScientificCancelGesture(h, true)
 		}
-	case WM_MOUSEWHEEL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MOUSEMOVE, 0x0215, 0x001F:
+	case WM_MOUSEWHEEL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MOUSEMOVE, WM_CAPTURECHANGED, WM_CANCELMODE, WM_KILLFOCUS:
 		if traceScientificMouse(h, msg, wParam, lParam) {
 			return 0
 		}
 	case 0x02E0: // WM_DPICHANGED
+		traceScientificCancelGesture(h, true)
 		if lParam != 0 {
 			r := (*RECT)(unsafe.Pointer(lParam))
 			pSetWindowPos.Call(h, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), SWP_NOZORDER|SWP_NOACTIVATE)
@@ -1499,7 +1525,7 @@ func traceAnalysisWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr
 		return 0
 	case WM_KEYDOWN:
 		if wParam == VK_ESCAPE {
-			if traceScientificCancelBox(h, true) {
+			if traceScientificCancelGesture(h, true) {
 				return 0
 			}
 			pDestroyWindow.Call(h)
@@ -1514,7 +1540,7 @@ func traceAnalysisWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr
 		pDestroyWindow.Call(h)
 		return 0
 	case WM_DESTROY:
-		traceScientificCancelBox(h, true)
+		traceScientificCancelGesture(h, true)
 		displayCloseOwner(h)
 		if traceAnalysisCancel != nil {
 			traceAnalysisCancel()
@@ -1525,7 +1551,7 @@ func traceAnalysisWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr
 		}
 		traceAnalysisPending = false
 		traceAnalysisManualGeneration = 0
-		traceScientificActiveScene = traceScientificScene{}
+		traceScientificDropGraph()
 		atomic.AddInt64(&traceAnalysisGeneration, 1)
 		traceAnalysisHwnd = 0
 		traceAnalysisUI = traceAnalysisControls{}

@@ -112,6 +112,8 @@ type displayEditor struct {
 	pageColor, invalid, loading, dragging bool
 	profileSize                           bool
 	profileSizeToken                      string
+	profileSizeChoice                     int
+	profileSizeLegacy                     [2]profileSizeLegacyDraft
 	drafts                                map[string]displayDraft
 	stops                                 []displaycore.GradientStop
 	initial                               [2]string
@@ -191,7 +193,7 @@ var displayCustomColors [16]uint32
 
 func displayEnsureWindows() {
 	if !displayRegistered {
-		icc := INITCOMMONCONTROLSEX{DwSize: uint32(unsafe.Sizeof(INITCOMMONCONTROLSEX{})), DwICC: 0x0008} // ICC_TAB_CLASSES
+		icc := INITCOMMONCONTROLSEX{DwSize: uint32(unsafe.Sizeof(INITCOMMONCONTROLSEX{})), DwICC: 0x0008 | 0x0004} // ICC_TAB_CLASSES | ICC_BAR_CLASSES
 		pInitCommonCtrls.Call(uintptr(unsafe.Pointer(&icc)))
 		displayRegistered = true
 		h, _, _ := pGetModuleHandleW.Call(0)
@@ -1548,6 +1550,8 @@ func displayLayoutEditorAtDPI(w *displayEditor, dpi int) {
 			switch id {
 			case deMin, deMax:
 				ww = min(ww, px(240))
+			case profileSizeMode:
+				ww = min(ww, px(260))
 			case dePercentLow, dePercentHigh, dePositionLow, dePositionHigh, deTickLength, deNodePosition, deUnit:
 				ww = min(ww, px(120))
 			case deTickFont, deTitleFont, dePlotTitleFont:
@@ -1581,7 +1585,18 @@ func displayLayoutEditorAtDPI(w *displayEditor, dpi int) {
 	if w.profileSize {
 		profileInitSizeControls(w, false)
 		profileRefreshSizePreview(w)
-		profileSizeLayout(w, fields, textRow)
+		meter := func(f profileSizingField) {
+			label := w.labels[f.edit]
+			labelW := min(max(px(144), m.plot.Measure(f.caption).Width+px(3)), areaWidth/3)
+			numberW := min(px(115), areaWidth/4)
+			trackW := max(1, areaWidth-labelW-numberW-2*gap)
+			row := max(m.control, px(26))
+			body = append(body, displayEditorPlacement{label, x, y + (row-m.line)/2, labelW, m.line + 2, true})
+			place(f.edit, x+labelW+gap, y+(row-m.control)/2, numberW, m.control)
+			place(f.slider, x+labelW+numberW+2*gap, y, trackW, row)
+			y += row + m.rowGap
+		}
+		profileSizeLayout(w, fields, textRow, meter)
 		for id, h := range w.controls {
 			if id == deTopTabs || id >= deReset && id <= deApplyPanels || visible[id] {
 				continue
@@ -1592,6 +1607,7 @@ func displayLayoutEditorAtDPI(w *displayEditor, dpi int) {
 			}
 		}
 		displayEditorPlaceWindows(body)
+		displayEditorPublishLayout(w)
 		return
 	}
 	// The title owns a hover tip and is always single-line. On short
@@ -1790,7 +1806,30 @@ func displayLayoutEditorAtDPI(w *displayEditor, dpi int) {
 		setText(w.labels[deDigits], "小数位 (0–12)")
 	}
 	displayEditorRefreshNode(w, false)
-	pRedrawWindow.Call(w.handle, 0, 0, RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|0x0400)
+	displayEditorPublishLayout(w)
+}
+
+// The batched child moves deliberately suppress paint and pixel copying.
+// Publish both page types after the complete visibility exchange, including
+// the regions uncovered by hidden controls and by the former custom preview.
+func displayEditorPublishLayout(w *displayEditor) {
+	if focus, _, _ := algorithmGetFocus.Call(); focus != 0 && focus != w.handle && focus != w.body && focus != w.controls[deTopTabs] {
+		for _, child := range w.controls {
+			if child == 0 {
+				continue
+			}
+			descendant, _, _ := pIsChild.Call(child, focus)
+			if child != focus && descendant == 0 {
+				continue
+			}
+			style, _, _ := algorithmGetWindowStyle.Call(child, ^uintptr(15))
+			if style&WS_VISIBLE == 0 || style&WS_DISABLED != 0 {
+				pSetFocus.Call(w.controls[deTopTabs])
+			}
+			break
+		}
+	}
+	pRedrawWindow.Call(w.handle, 0, 0, RDW_INVALIDATE|RDW_ERASE|RDW_UPDATENOW|RDW_ALLCHILDREN|0x0400)
 }
 
 type displayEditorPlacement struct {
@@ -2137,7 +2176,7 @@ func displayEditorCommand(w *displayEditor, id, code int) {
 			displayStoreDraft(w)
 			w.profileSize = true
 			profileInitSizeControls(w, false)
-			setText(w.status, "横向或纵向留空：保留该轴；应用前核对下方实际覆盖。")
+			setText(w.status, "比例和振幅先编辑，点击应用或确定才更新剖面。")
 			displayLayoutEditor(w)
 		}
 		return
@@ -2535,7 +2574,7 @@ func displayEditorColorHistogram(w *displayEditor, e *displaySurfaceState, m, ba
 	return r, d
 }
 func displayEditorPaint(w *displayEditor, dc uintptr) {
-	if w.preview.Right <= w.preview.Left || w.preview.Bottom <= w.preview.Top {
+	if w.profileSize || w.preview.Right <= w.preview.Left || w.preview.Bottom <= w.preview.Top {
 		return
 	}
 	dpi := displayDPI(w.handle)
@@ -2900,6 +2939,10 @@ func displayEditorBodyProc(h uintptr, msg uint32, wp, lp uintptr) uintptr {
 		case WM_PAINT:
 			displayEditorPaintBody(w, h)
 			return 0
+		case WM_HSCROLL:
+			if profileSizeScroll(w, lp) {
+				return 0
+			}
 		case 0x0115, 0x020a: // Settings are tabbed, never scroll hidden content.
 			return 0
 		case WM_SETCURSOR:

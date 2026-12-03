@@ -195,6 +195,13 @@ func viewFilterCurrentStyle() viewFilterStyle {
 }
 
 func makeViewFilterRequest(settings [2]SideFilterState, force viewFilterTarget) (viewFilterRequest, error) {
+	return makeViewFilterRequestForCanvas(settings, force, false)
+}
+
+// A fixed-scale canvas reuses the numerical snapshot reader with the accepted
+// loaded line and sample coverage. Its visible pixel window is not an input to
+// this request, so scrolling never invalidates the source cache.
+func makeViewFilterRequestForCanvas(settings [2]SideFilterState, force viewFilterTarget, wholeLine bool) (viewFilterRequest, error) {
 	r := viewFilterRequest{key: viewFilterCurrentKey(), style: viewFilterCurrentStyle(), settings: settings, force: force}
 	if viewFilter.baseKey == r.key && viewFilter.baseStyle == r.style {
 		r.baseTone = viewFilter.baseTone
@@ -205,6 +212,10 @@ func makeViewFilterRequest(settings [2]SideFilterState, force viewFilterTarget) 
 	}
 	if d == nil || d.fa == nil || d.ga == nil || poststackCompareInputPreparing() {
 		return r, fmt.Errorf("请等待当前剖面与几何加载完成")
+	}
+	if wholeLine {
+		r.key.first, r.key.last = seismicCompareSampleBounds(d.fa)
+		r.style.profileSameSpot = true
 	}
 	modeName := "Inline"
 	if compareMode == 1 {
@@ -249,7 +260,9 @@ func makeViewFilterRequest(settings [2]SideFilterState, force viewFilterTarget) 
 		} else {
 			tr, co = filterPhysicalTraceRange(tr, co, start, end, step)
 		}
-		tr, co = filterLineRange(tr, co, compareLineXMin, compareLineXMax)
+		if !wholeLine {
+			tr, co = filterLineRange(tr, co, compareLineXMin, compareLineXMax)
+		}
 		if len(tr) == 0 {
 			if i == 1 && !force.includes(i) {
 				r.deltaReason = "B 当前范围没有可见道"
@@ -404,7 +417,11 @@ func computeViewFilterSnapshotWithCache(ctx context.Context, r viewFilterRequest
 		}
 	}
 	s.first, s.last = s.rows[0].first, s.rows[0].last
-	if r.style.profileSameSpot {
+	// An independent B is selected in absolute time even in the ordinary
+	// three-panel view. Its numerical pairing cannot depend on whether the
+	// same-place presentation (or a previous raster's clock) is active.
+	physicalClock := r.style.profileSameSpot || s.rows[1].physicalTimeWindow
+	if physicalClock {
 		s.profileReason = r.deltaReason
 		switch {
 		case files[0] == nil || files[1] == nil:
@@ -475,8 +492,10 @@ func computeViewFilterSnapshotWithCache(ctx context.Context, r viewFilterRequest
 		first := maxInt(aRow.first, bRow.first+bRow.offset)
 		last := minInt(aRow.last, bRow.last+bRow.offset)
 		var axisErr error
-		if r.style.profileSameSpot && s.profileReady {
-			if first > last {
+		if physicalClock {
+			if !s.profileReady {
+				axisErr = fmt.Errorf("%s", s.profileReason)
+			} else if first > last {
 				axisErr = fmt.Errorf("A/B 当前窗没有共同物理样点")
 				s.profileReady, s.profileReason = false, axisErr.Error()
 			}
@@ -890,7 +909,7 @@ func handleViewFilterReady() {
 		} else if r.snapshot.profileReason != "" {
 			viewFilter.status = "保留并排查看：" + r.snapshot.profileReason
 		}
-	} else if r.request.style.profileSameSpot && r.snapshot.profileReady {
+	} else if r.snapshot.profileReady && !viewFilterAnyEnabled(r.snapshot.settings) {
 		viewFilter.status = "A/B 剖面已按绝对时间对齐"
 	}
 	if r.snapshot.deltaReason != "" && r.request.key.b != "" && r.request.style.size[2][0] > 0 {

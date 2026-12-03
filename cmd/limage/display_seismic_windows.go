@@ -1508,15 +1508,31 @@ func seismicAcrossFraction(coords []int32, v float64) (float64, bool) {
 }
 
 func saveSeismicCompareBMP(path string) error {
+	if attributeViewIsOpen() && attributeCurrentResult() != nil && compareMode != 2 {
+		w, h := clientSize(compareHwnd)
+		top := 90 + displayPixelDIP(12, displayDPI(compareHwnd))
+		return saveSeismicDisplayBMP(path, w, h-top, func(dc uintptr) {
+			attributeViewPaint(dc, -top, false)
+			annotationPaintCommitted(dc, -top, true)
+		})
+	}
 	if len(compareA.bgra) == 0 {
 		return fmt.Errorf("没有可导出的地震图像")
+	}
+	if profilePhysicalActive() && profileCanvas.frame != nil {
+		w, h := clientSize(compareHwnd)
+		top := int(seismicCompareLayouts()[0].Outer.Top)
+		return saveSeismicDisplayBMP(path, w, h-top, func(dc uintptr) {
+			profilePaintPhysicalCanvas(dc, -top, false)
+			annotationPaintCommitted(dc, -top, true)
+		})
 	}
 	if profileCompareCompositeFrame() != nil {
 		w, h := clientSize(compareHwnd)
 		top := int(profileCompareLayouts()[0].Outer.Top)
 		return saveSeismicDisplayBMP(path, w, h-top, func(dc uintptr) {
 			profilePaintCompareComposite(dc, -top, false)
-			paintCompareCommittedAnnotationsOffset(dc, -top)
+			annotationPaintCommitted(dc, -top, true)
 		})
 	}
 	panels := comparePanelRectsAll()
@@ -1535,6 +1551,6 @@ func saveSeismicCompareBMP(path string) error {
 			r.Bottom -= int32(top)
 			paintSeismicComparePanel(dc, r, *p, i, false)
 		}
-		paintCompareCommittedAnnotationsOffset(dc, -top)
+		annotationPaintCommitted(dc, -top, true)
 	})
 }

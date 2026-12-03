@@ -83,6 +83,7 @@ type volumeSceneState struct {
 	f                                         *segy.File
 	g                                         *segy.GeometryIndex
 	c                                         *segy.TimeSliceCache
+	clock                                     segy.TraceSampleClock
 	inline, crossline, time                   comparePanel
 	il, xl                                    int32
 	sample, sampleMin, sampleMax              int
@@ -98,28 +99,36 @@ type volumeSceneState struct {
 	axisILFactor, axisXLFactor, axisZFactor   float64
 	aspectMode                                int
 }
+type volumePrepareOwner struct {
+	hwnd     uintptr
+	instance uint64
+}
+
 type volumePrepareResult struct {
-	gen    int64
-	side   int
-	path   string
-	f      *segy.File
-	g      *segy.GeometryIndex
-	cache  *segy.TimeSliceCache
-	detect segy.GeometryDetectResult
-	stats  segy.GeometryBuildStats
-	vals   []float32
-	il, xl int32
-	sample int
-	err    error
+	owner                        volumePrepareOwner
+	gen                          int64
+	side                         int
+	path                         string
+	f                            *segy.File
+	g                            *segy.GeometryIndex
+	cache                        *segy.TimeSliceCache
+	detect                       segy.GeometryDetectResult
+	stats                        segy.GeometryBuildStats
+	vals                         []float32
+	il, xl                       int32
+	sample, sampleMin, sampleMax int
+	clock                        segy.TraceSampleClock
+	err                          error
 }
 
 var (
-	volumeHwnd uintptr
-	vc         volumeControls
-	volumePath string
-	volumeF    *segy.File
-	volumeG    *segy.GeometryIndex
-	volumeC    *segy.TimeSliceCache
+	volumeHwnd  uintptr
+	vc          volumeControls
+	volumePath  string
+	volumeF     *segy.File
+	volumeG     *segy.GeometryIndex
+	volumeC     *segy.TimeSliceCache
+	volumeClock segy.TraceSampleClock
 
 	volumeInline, volumeCrossline, volumeTime comparePanel
 	volumeIL, volumeXL                        int32
@@ -140,6 +149,7 @@ var (
 	volumeBusy                 int32
 	volumeGen                  int64
 	volumePendingMu            sync.Mutex
+	volumePendingOwner         volumePrepareOwner
 	volumePending              *volumePrepareResult
 	volumeIndexProgressVisible bool
 	volumeIndexProgressGen     int64
@@ -183,6 +193,7 @@ var (
 	volumeResidualKey          string
 	volumeResidualNote         string
 	volumeResidualDisplayRange [2]float64
+	volumeResidualCache        volumeDifferenceCache
 
 	// CIGVis-style turntable camera for the native orthographic renderer.
 	// The 3-D view remains dependency-free, but follows the same visual logic:
@@ -227,7 +238,7 @@ func captureVolumeSceneState() volumeSceneState {
 	return volumeSceneState{
 		valid: volumeF != nil && volumeG != nil,
 		path:  volumePath,
-		f:     volumeF, g: volumeG, c: volumeC,
+		f:     volumeF, g: volumeG, c: volumeC, clock: volumeClock,
 		inline: volumeInline, crossline: volumeCrossline, time: volumeTime,
 		il: volumeIL, xl: volumeXL, sample: volumeSample,
 		sampleMin: volumeSampleMin, sampleMax: volumeSampleMax,
@@ -246,6 +257,7 @@ func captureVolumeSceneState() volumeSceneState {
 func applyVolumeSceneState(st volumeSceneState) {
 	volumePath = st.path
 	volumeF, volumeG, volumeC = st.f, st.g, st.c
+	volumeClock = st.clock
 	volumeInline, volumeCrossline, volumeTime = st.inline, st.crossline, st.time
 	volumeIL, volumeXL, volumeSample = st.il, st.xl, st.sample
 	volumeSampleMin, volumeSampleMax = st.sampleMin, st.sampleMax
@@ -409,17 +421,31 @@ func volumeTraceAnalysisSelectionForWorld(panel int, ilValue, xlValue, sampleVal
 	if !ok {
 		return traceAnalysisSelection{}, fmt.Errorf("IL %d / XL %d 没有实际 SEG-Y 道", il, xl)
 	}
-	marker := clampInt(int(math.Round(sampleValue)), volumeSampleMin, volumeSampleMax)
+	axis := activeVolumeSampleClock()
+	clock, err := volumeF.ExportTraceSampleClock(trace)
+	if err != nil {
+		return traceAnalysisSelection{}, err
+	}
+	firstUS, lastUS := volumeActiveTimeUS(float64(volumeSampleMin)), volumeActiveTimeUS(float64(volumeSampleMax))
+	span, covered, err := segy.AlignExportTimeWindow(firstUS, lastUS, axis, &clock)
+	if err != nil || !covered {
+		return traceAnalysisSelection{}, fmt.Errorf("IL %d / XL %d 的绝对时间窗没有可分析的共同样点", il, xl)
+	}
+	markerTimeUS := volumeActiveTimeUS(float64(clampInt(int(math.Round(sampleValue)), volumeSampleMin, volumeSampleMax)))
+	if markerTimeUS < float64(span.StartUS) || markerTimeUS > float64(span.EndUS) {
+		return traceAnalysisSelection{}, fmt.Errorf("IL %d / XL %d 在所点时间没有有效覆盖", il, xl)
+	}
+	marker := span.FirstB + int(math.Round((markerTimeUS-float64(span.StartUS))/float64(clock.IntervalUS)))
 	role := volumeActiveSideName()
 	if role == "" {
 		role = "A"
 	}
 	panelName := []string{"Inline", "Crossline", "Time Slice"}[panel]
 	return traceAnalysisSelection{Targets: []traceAnalysisTarget{{Role: role, Path: volumeF.Info.Path, Trace: trace,
-		SampleStart: volumeSampleMin, SampleEnd: volumeSampleMax, MarkerSample: marker,
+		SampleStart: span.FirstB, SampleEnd: span.FirstB + span.Samples - 1, MarkerSample: marker,
 		Inline: il, Crossline: xl, HasGeometry: true}},
 		Context: fmt.Sprintf("%s | %s Full View | IL %d / XL %d | Time %s", role, panelName, il, xl,
-			formatAdaptiveTimeMS(float64(marker*volumeF.Info.SampleIntervalUS)/1000))}, nil
+			formatAdaptiveTimeMS(markerTimeUS/1000))}, nil
 }
 
 // createVolumeWindowShell creates the real Volume top-level window without
@@ -477,6 +503,7 @@ func createVolumeWindowShellMode(directHomeOpen, showNow bool) bool {
 		return false
 	}
 	volumeHwnd = h
+	resetVolumePrepareMailbox(h)
 	createVolumeUI()
 	forceVolume3DViewState()
 	setText(vc.status, "3D View：请选择或拖入一份叠后三维 SEG-Y 数据。")
@@ -516,10 +543,14 @@ func loadVolumePathIntoShell(path string, directHomeOpen bool) bool {
 	// If an empty shell is being reused after a cancelled/failed selection,
 	// clear any partial A/B state before installing the new path.
 	atomic.AddInt64(&volumeGen, 1)
+	cancelVolumeRangeExport()
 	if volumeF != nil {
 		volumeF.Close()
 	}
 	volumeF, volumeG, volumeC = nil, nil, nil
+	volumeClock = segy.TraceSampleClock{}
+	volumeResidualCache = volumeDifferenceCache{}
+	volumeResidualKey = ""
 	volumeScenes = [2]volumeSceneState{}
 	volumeCompareMode = false
 	volumeShowDiff = false
@@ -529,6 +560,9 @@ func loadVolumePathIntoShell(path string, directHomeOpen bool) bool {
 	volumeTimeVals, volumeTimeRaster, volumeTimeMask = nil, nil, nil
 	volumeTimeMin, volumeTimeMax = -1, 1
 	volumePath = path
+	volumeAttributeClearFrame()
+	volumeAttributeResetCoverage()
+	volumeAttributeControlVisibility()
 	volumeForce3DOnReady = true
 	forceVolume3DViewState()
 	destroyVolumeBase()
@@ -650,6 +684,7 @@ func createVolumeUI() {
 	pEnableWindow.Call(vc.trace, 0)
 	vc.status = createCtrl(volumeHwnd, "STATIC", "正在准备三维体...", WS_CHILD|WS_VISIBLE, 10, 64, 1480, 18, IDVOL_STATUS)
 	vc.indexProgress = createCtrl(volumeHwnd, "msctls_progress32", "", WS_CHILD, 1240, 64, 250, 17, 0)
+	volumeAttributeCreateControls()
 	pSendMessageW.Call(vc.indexProgress, PBM_SETRANGE, 0, uintptr(uint32(100)<<16))
 	layoutVolumeIndexProgress()
 }
@@ -699,9 +734,11 @@ func hideVolumeIndexProgress(gen int64) {
 	layoutVolumeIndexProgress()
 }
 
-func postVolumeIndexProgress(gen int64, percent int) {
-	if volumeHwnd != 0 {
-		pPostMessageW.Call(volumeHwnd, WM_VOLUME_INDEX_PROGRESS, uintptr(clampInt(percent, 0, 100)), uintptr(gen))
+func postVolumeIndexProgress(owner volumePrepareOwner, gen int64, percent int) {
+	volumePendingMu.Lock()
+	defer volumePendingMu.Unlock()
+	if owner.hwnd != 0 && owner == volumePendingOwner && gen == atomic.LoadInt64(&volumeGen) {
+		pPostMessageW.Call(owner.hwnd, WM_VOLUME_INDEX_PROGRESS, uintptr(clampInt(percent, 0, 100)), uintptr(gen))
 	}
 }
 
@@ -723,6 +760,9 @@ func handleVolumeIndexProgress(percent int, gen int64) {
 }
 
 func volumePanelRects() [3]RECT {
+	if volumeAttributeSplitActive() && volumeRenderRectOverride != nil {
+		return volumeAttributeFlatRects(*volumeRenderRectOverride, displayDPI(volumeHwnd))
+	}
 	cw, ch := clientSize(volumeHwnd)
 	top := 130
 	bottom := 42
@@ -741,8 +781,12 @@ func volumePanelRects() [3]RECT {
 	for i := 0; i < 3; i++ {
 		left := margin + i*(each+gap)
 		right := left + each
-		if i == 2 && right-left > 170 && !remainingColorHidden(volumeHwnd, volumeDisplaySceneKey()) {
-			right -= 26
+		if i == 2 && right-left > 170 {
+			if volumeAttributeApplicable() {
+				right -= minInt(displayPixelDIP(90, displayDPI(volumeHwnd)), each/3)
+			} else if !remainingColorHidden(volumeHwnd, volumeDisplaySceneKey()) {
+				right -= 26
+			}
 		}
 		out[i] = RECT{Left: int32(left), Top: int32(top), Right: int32(right), Bottom: int32(top + h)}
 	}
@@ -779,7 +823,9 @@ func volumeSingleCubeRect() RECT {
 	if ch < 520 {
 		top, bottom = 80, 24
 	}
-	if !remainingColorHidden(volumeHwnd, displayVolumeKey) {
+	if volumeAttributeApplicable() {
+		right += displayPixelDIP(120, displayDPI(volumeHwnd))
+	} else if !remainingColorHidden(volumeHwnd, displayVolumeKey) {
 		right += 70
 	}
 	return RECT{Left: int32(left), Top: int32(top), Right: int32(maxInt(left+10, cw-right)), Bottom: int32(maxInt(top+10, ch-bottom))}
@@ -850,7 +896,9 @@ func volumeFocusRect() RECT {
 	cw, ch := clientSize(volumeHwnd)
 	left, right := 72, 42
 	top, bottom := 116, 58
-	if !remainingColorHidden(volumeHwnd, volumeDisplaySceneKey()) {
+	if volumeAttributeApplicable() {
+		right += displayPixelDIP(120, displayDPI(volumeHwnd))
+	} else if !remainingColorHidden(volumeHwnd, volumeDisplaySceneKey()) {
 		right += 70
 	}
 	return RECT{Left: int32(left), Top: int32(top), Right: int32(maxInt(left+10, cw-right)), Bottom: int32(maxInt(top+10, ch-bottom))}
@@ -1160,7 +1208,8 @@ func volumeShortcutHelpText() string {
 		"Ctrl+双击      在点击处重新定位三维交点（保持 3D）\n\n" +
 		"坐标轴：IL / XL 分别贴近后上方数据边，T 单独贴近屏幕左侧竖边；三轴均显示最小值、当前值和最大值。\n" +
 		"风格=干净：只显示地震纹理；不画 Bounding Box、切片边框或三面交界线。\n\n" +
-		"3D 对比：点击“比”加载 B，左右视图可独立旋转/缩放/FOV/轴比例/切片位置；点击任一侧后顶部控件作用于该侧。\n" +
+		"3D 对比：点击“比”选择地震 A/B 或属性对比。地震 A/B 的视图可独立旋转、缩放和定位；属性双联使用相同三向定位。\n" +
+		"属性对比：Ctrl+1/2/3 翻看输入、属性或融合，Ctrl+Tab 切回上一幅；单击确定三维相交位置。\n" +
 		"差：在 A/B 旁增加 A-B 三维残差视图；残差位置和 Camera 跟随左图，便于同位置 QC。\n" +
 		"与左图一致：把 B 的 IL/XL/Time、Camera、FOV、Zoom/Pan 与 X/Y/Z 比例快速同步到 A。\n" +
 		"出：按 IL / XL / Time 自定义范围导出 A、B 或 A-B 三维子体 SEG-Y。\n\n" +
@@ -1168,6 +1217,19 @@ func volumeShortcutHelpText() string {
 }
 
 func handleVolumeShortcut(key uintptr) bool {
+	if volumeAttributeApplicable() {
+		ctrl, _, _ := pGetKeyStateVolume.Call(0x11 /* VK_CONTROL */)
+		if ctrl&0x8000 != 0 {
+			switch key {
+			case '1', '2', '3':
+				volumeAttributeSetMode(int(key - '1'))
+				return true
+			case 0x09: // VK_TAB
+				volumeAttributeSetMode(volumeAttribute.previousMode)
+				return true
+			}
+		}
+	}
 	if volumeHwnd == 0 || !volume3D || volumeFocusPanel >= 0 {
 		return false
 	}
@@ -2064,13 +2126,13 @@ func volumeDrawCoordinateAxes(hdc uintptr) {
 		fmt.Sprintf("%d", b.CrosslineMin), fmt.Sprintf("%d", volumeXL), fmt.Sprintf("%d", b.CrosslineMax), xlStart, xlCurP, xlEnd))
 
 	if volumeF != nil {
-		t0 := float64(volumeSampleMin*volumeF.Info.SampleIntervalUS) / 1000.0
-		t1 := float64(volumeSampleMax*volumeF.Info.SampleIntervalUS) / 1000.0
+		t0 := volumeActiveTimeUS(float64(volumeSampleMin)) / 1000
+		t1 := volumeActiveTimeUS(float64(volumeSampleMax)) / 1000
 		ft := .5
 		if volumeSampleMax > volumeSampleMin {
 			ft = clampFloat(float64(volumeSample-volumeSampleMin)/float64(volumeSampleMax-volumeSampleMin), 0, 1)
 		}
-		tCur := float64(volumeSample*volumeF.Info.SampleIntervalUS) / 1000.0
+		tCur := volumeActiveTimeUS(float64(volumeSample)) / 1000
 		tCurP := addVolumePt(volumeProjectNorm(bestTIL, bestTXL, ft), tShift)
 		drawVolumeCoordRuler(hdc, tStart, tEnd, center, "T", makeTicks(ft,
 			formatAdaptiveTimeMS(t0), formatAdaptiveTimeMS(tCur), formatAdaptiveTimeMS(t1), tStart, tCurP, tEnd))
@@ -2345,6 +2407,19 @@ func volumePaletteBGRA(idx []byte) []byte {
 	return out
 }
 
+func volumeMaskedPaletteBGRA(idx []byte, values []float64) []byte {
+	out := volumePaletteBGRA(idx)
+	for i, value := range values {
+		if i >= len(idx) {
+			break
+		}
+		if !finiteFloat(value) {
+			out[i*4], out[i*4+1], out[i*4+2] = 255, 255, 255
+		}
+	}
+	return out
+}
+
 func volumeRasterBGRA(v []float32, mask []bool, lo, hi float64) []byte {
 	pal := volumePalette()
 	out := make([]byte, len(v)*4)
@@ -2415,6 +2490,13 @@ func startVolumePrepareForSide(path string, side int) {
 	if volumeHwnd == 0 || path == "" || side < 0 || side > 1 {
 		return
 	}
+	volumePendingMu.Lock()
+	owner := volumePendingOwner
+	volumePendingMu.Unlock()
+	if owner.hwnd != volumeHwnd {
+		return
+	}
+	cancelVolumeRangeExport()
 	gen := atomic.AddInt64(&volumeGen, 1)
 	setVolumeBusy(1)
 	showVolumeIndexProgress(gen, 0)
@@ -2426,7 +2508,7 @@ func startVolumePrepareForSide(path string, side int) {
 	}
 	// Capture the left reference before the worker starts. B is initialized at
 	// the nearest matching IL/XL/time so side-by-side comparison is immediately useful.
-	refIL, refXL, refTimeMS := int32(0), int32(0), -1.0
+	refIL, refXL, refTimeUS := int32(0), int32(0), math.NaN()
 	if side == 1 && volumeScenes[0].valid {
 		left := volumeScenes[0]
 		if volumeActiveSide == 0 && volumeF != nil {
@@ -2434,31 +2516,45 @@ func startVolumePrepareForSide(path string, side int) {
 		}
 		refIL, refXL = left.il, left.xl
 		if left.f != nil {
-			refTimeMS = float64(left.sample*left.f.Info.SampleIntervalUS) / 1000.0
+			refTimeUS = volumeSceneTimeUS(left, float64(left.sample))
 		}
 	}
-	go func(path string, side int, gnum int64, targetIL, targetXL int32, targetTimeMS float64) {
-		r := &volumePrepareResult{gen: gnum, side: side, path: path}
+	useOriginRange, originFirst, originLast := side == 0 && originValid, originSampleStart, originSampleEnd
+	attributeInput := volumeAttributeSource(path, side)
+	go func(path string, side int, gnum int64, targetIL, targetXL int32, targetTimeUS float64) {
+		r := &volumePrepareResult{owner: owner, gen: gnum, side: side, path: path}
 		f, err := segy.Open(path)
 		if err != nil {
 			r.err = err
 			postVolumeReady(r)
 			return
 		}
-		postVolumeIndexProgress(gnum, 5)
-		det, err := f.DetectGeometryBytes(3000)
-		if err != nil {
-			f.Close()
-			r.err = fmt.Errorf("自动识别 IL/XL 失败: %w", err)
-			postVolumeReady(r)
-			return
+		postVolumeIndexProgress(owner, gnum, 5)
+		det := segy.GeometryDetectResult{}
+		if attributeInput != nil {
+			if _, err := viewFilterSourceIdentity(f, path, attributeInput.source.identity); err != nil {
+				f.Close()
+				r.err = fmt.Errorf("属性输入已变化，请重新计算: %w", err)
+				postVolumeReady(r)
+				return
+			}
+			det.InlineByte, det.CrosslineByte = attributeInput.mapBytes.il, attributeInput.mapBytes.xl
+			det.Confidence = 1
+		} else {
+			det, err = f.DetectGeometryBytes(3000)
+			if err != nil {
+				f.Close()
+				r.err = fmt.Errorf("自动识别 IL/XL 失败: %w", err)
+				postVolumeReady(r)
+				return
+			}
 		}
-		postVolumeIndexProgress(gnum, 10)
+		postVolumeIndexProgress(owner, gnum, 10)
 		idx, st, err := f.BuildGeometryIndexCachedProgress(det.InlineByte, det.CrosslineByte, 0, func(done, total int) {
 			if total <= 0 {
 				return
 			}
-			postVolumeIndexProgress(gnum, 10+80*done/total)
+			postVolumeIndexProgress(owner, gnum, 10+80*done/total)
 		})
 		if err != nil {
 			f.Close()
@@ -2466,14 +2562,30 @@ func startVolumePrepareForSide(path string, side int) {
 			postVolumeReady(r)
 			return
 		}
-		postVolumeIndexProgress(gnum, 90)
+		postVolumeIndexProgress(owner, gnum, 90)
 		if !idx.Poststack {
 			f.Close()
 			r.err = fmt.Errorf("“体”三视图目前用于叠后三维：检测到同一 IL/XL bin 有较多重复道")
 			postVolumeReady(r)
 			return
 		}
-		cache := segy.NewTimeSliceCache(f, idx)
+		if len(idx.TraceNumbers) == 0 {
+			f.Close()
+			r.err = fmt.Errorf("三维几何没有可用的参考道")
+			postVolumeReady(r)
+			return
+		}
+		clock, err := f.ExportTraceSampleClock(idx.TraceNumbers[0])
+		if err != nil {
+			f.Close()
+			r.err = fmt.Errorf("读取三维参考道时间轴: %w", err)
+			postVolumeReady(r)
+			return
+		}
+		// Keep the binary-header stride as the reference-axis extent so a
+		// short first trace cannot crop all the other physical traces.
+		clock.SampleCount = f.Info.SamplesPerTrace
+		cache := segy.NewAlignedTimeSliceCache(f, idx, clock)
 		il := idx.InlineValues[len(idx.InlineValues)/2]
 		xl := idx.CrosslineValues[len(idx.CrosslineValues)/2]
 		if side == 1 {
@@ -2484,19 +2596,16 @@ func startVolumePrepareForSide(path string, side int) {
 				xl = idx.CrosslineValues[i]
 			}
 		}
-		smin, smax := 0, f.Info.SamplesPerTrace-1
-		if originValid {
-			smin, smax = originSampleStart, originSampleEnd
-			if smin < 0 {
-				smin = 0
-			}
-			if smax < 0 || smax >= f.Info.SamplesPerTrace {
-				smax = f.Info.SamplesPerTrace - 1
+		smin, smax := 0, clock.SampleCount-1
+		if useOriginRange {
+			smin = clampInt(originFirst, 0, smax)
+			if originLast >= smin && originLast <= smax {
+				smax = originLast
 			}
 		}
 		sample := smin + (smax-smin)/2
-		if side == 1 && targetTimeMS >= 0 && f.Info.SampleIntervalUS > 0 {
-			sample = int(math.Round(targetTimeMS * 1000.0 / float64(f.Info.SampleIntervalUS)))
+		if side == 1 && finiteFloat(targetTimeUS) {
+			sample = int(math.Round((targetTimeUS - float64(clock.OriginUS)) / float64(clock.IntervalUS)))
 			sample = clampInt(sample, smin, smax)
 		}
 		vals, _, err := cache.GetSlice(sample)
@@ -2506,28 +2615,58 @@ func startVolumePrepareForSide(path string, side int) {
 			postVolumeReady(r)
 			return
 		}
-		postVolumeIndexProgress(gnum, 100)
+		postVolumeIndexProgress(owner, gnum, 100)
 		r.f, r.g, r.cache = f, idx, cache
 		r.detect, r.stats, r.vals = det, st, append([]float32(nil), vals...)
-		r.il, r.xl, r.sample = il, xl, sample
+		r.il, r.xl, r.sample, r.sampleMin, r.sampleMax, r.clock = il, xl, sample, smin, smax, clock
 		postVolumeReady(r)
-	}(path, side, gen, refIL, refXL, refTimeMS)
+	}(path, side, gen, refIL, refXL, refTimeUS)
+}
+
+// A new shell (even if Windows reuses the handle) must not receive another
+// shell's ready notifications. Closing also releases an unconsumed Reader.
+func resetVolumePrepareMailbox(h uintptr) {
+	volumePendingMu.Lock()
+	old := volumePending
+	volumePendingOwner = volumePrepareOwner{hwnd: h, instance: volumePendingOwner.instance + 1}
+	volumePending = nil
+	volumePendingMu.Unlock()
+	if old != nil && old.f != nil {
+		old.f.Close()
+	}
 }
 
 func postVolumeReady(r *volumePrepareResult) {
-	if volumeHwnd == 0 {
-		if r != nil && r.f != nil {
+	if r == nil {
+		return
+	}
+	volumePendingMu.Lock()
+	defer volumePendingMu.Unlock()
+	if r.owner.hwnd == 0 || r.owner != volumePendingOwner {
+		if r.f != nil {
 			r.f.Close()
 		}
 		return
 	}
-	volumePendingMu.Lock()
+	if r.gen != atomic.LoadInt64(&volumeGen) {
+		if r.f != nil {
+			r.f.Close()
+		}
+		// Balance the busy count on the same live owner, without touching
+		// its mailbox: the newer completion may already be waiting there.
+		pPostMessageW.Call(r.owner.hwnd, WM_VOLUME_READY, 1, 0)
+		return
+	}
 	if volumePending != nil && volumePending.f != nil {
 		volumePending.f.Close()
 	}
 	volumePending = r
-	volumePendingMu.Unlock()
-	pPostMessageW.Call(volumeHwnd, WM_VOLUME_READY, 0, 0)
+	if ok, _, _ := pPostMessageW.Call(r.owner.hwnd, WM_VOLUME_READY, 0, 0); ok == 0 {
+		volumePending = nil
+		if r.f != nil {
+			r.f.Close()
+		}
+	}
 }
 
 func handleVolumeReady() {
@@ -2572,24 +2711,20 @@ func handleVolumeReady() {
 		previousValid = true
 	}
 
+	// Any accepted dataset change invalidates the previous export snapshot.
+	cancelVolumeRangeExport()
 	// Replacing an already loaded side must release its independent file handle.
 	if volumeScenes[r.side].valid && volumeScenes[r.side].f != nil && volumeScenes[r.side].f != r.f {
 		volumeScenes[r.side].f.Close()
 	}
+	volumeResidualCache = volumeDifferenceCache{}
+	volumeResidualKey = ""
 
 	volumePath = r.path
 	volumeF, volumeG, volumeC = r.f, r.g, r.cache
+	volumeClock = r.clock
 	volumeIL, volumeXL, volumeSample = r.il, r.xl, r.sample
-	volumeSampleMin, volumeSampleMax = 0, volumeF.Info.SamplesPerTrace-1
-	if originValid {
-		volumeSampleMin, volumeSampleMax = originSampleStart, originSampleEnd
-		if volumeSampleMin < 0 {
-			volumeSampleMin = 0
-		}
-		if volumeSampleMax < 0 || volumeSampleMax >= volumeF.Info.SamplesPerTrace {
-			volumeSampleMax = volumeF.Info.SamplesPerTrace - 1
-		}
-	}
+	volumeSampleMin, volumeSampleMax = r.sampleMin, r.sampleMax
 	volumeTimeVals = append([]float32(nil), r.vals...)
 	volumeTimeRaster, volumeTimeMask = nil, nil
 	volumeInlineValues, volumeCrosslineValues = nil, nil
@@ -2624,6 +2759,7 @@ func handleVolumeReady() {
 	updateVolumeTimePanel()
 	volumeScenes[r.side] = captureVolumeSceneState()
 	volumeScenes[r.side].valid = true
+	updateVolumeExportAvailability()
 
 	cacheTag := "full-scan"
 	if r.stats.FromCache {
@@ -2676,6 +2812,7 @@ func startVolumeCompare() {
 	if volumeCompareMode {
 		saveActiveVolumeScene()
 		volumeCompareMode = false
+		volumeAttributeControlVisibility()
 		if volumeScenes[0].valid {
 			volumeActiveSide = 0
 			applyVolumeSceneState(volumeScenes[0])
@@ -2691,6 +2828,8 @@ func startVolumeCompare() {
 			pSendMessageW.Call(vc.diff, BM_SETCHECK, 0, 0)
 		}
 		volumeShowDiff = false
+		volumeResidualCache = volumeDifferenceCache{}
+		volumeResidualKey = ""
 		syncVolumeSceneControls()
 		updateVolumeStatusLine("单体 3D View")
 		destroyVolumeBase()
@@ -2700,6 +2839,9 @@ func startVolumeCompare() {
 	if volumeScenes[1].valid {
 		saveActiveVolumeScene()
 		volumeCompareMode = true
+		volumeAttributeClearFrame()
+		volumeAttributeResetCoverage()
+		volumeAttributeControlVisibility()
 		volumeActiveSide = 1
 		applyVolumeSceneState(volumeScenes[1])
 		setText(vc.compare, "单")
@@ -2750,9 +2892,9 @@ func matchVolumeRightToLeft() {
 			right.xl = right.g.CrosslineValues[i]
 		}
 	}
-	if left.f != nil && right.f != nil && right.f.Info.SampleIntervalUS > 0 {
-		timeUS := float64(left.sample * left.f.Info.SampleIntervalUS)
-		right.sample = clampInt(int(math.Round(timeUS/float64(right.f.Info.SampleIntervalUS))), right.sampleMin, right.sampleMax)
+	if left.f != nil && right.f != nil && right.clock.IntervalUS > 0 {
+		timeUS := volumeSceneTimeUS(left, float64(left.sample))
+		right.sample = clampInt(int(math.Round((timeUS-float64(right.clock.OriginUS))/float64(right.clock.IntervalUS))), right.sampleMin, right.sampleMax)
 	}
 	volumeScenes[1] = right
 	volumeActiveSide = 1
@@ -2899,12 +3041,12 @@ func remapVolumeSharedNormalization() {
 	volumeTimeMin, volumeTimeMax = lo, hi
 	if len(volumeInlineValues) == volumeInline.w*volumeInline.h && len(volumeInlineValues) > 0 {
 		volumeInline.indices = segy.MapAmplitudeValues(volumeInlineValues, lo, hi)
-		volumeInline.bgra = volumePaletteBGRA(volumeInline.indices)
+		volumeInline.bgra = volumeMaskedPaletteBGRA(volumeInline.indices, volumeInlineValues)
 		volumeInline.stats.MapMin, volumeInline.stats.MapMax = lo, hi
 	}
 	if len(volumeCrosslineValues) == volumeCrossline.w*volumeCrossline.h && len(volumeCrosslineValues) > 0 {
 		volumeCrossline.indices = segy.MapAmplitudeValues(volumeCrosslineValues, lo, hi)
-		volumeCrossline.bgra = volumePaletteBGRA(volumeCrossline.indices)
+		volumeCrossline.bgra = volumeMaskedPaletteBGRA(volumeCrossline.indices, volumeCrosslineValues)
 		volumeCrossline.stats.MapMin, volumeCrossline.stats.MapMax = lo, hi
 	}
 	if len(volumeTimeRaster) == volumeTime.w*volumeTime.h && len(volumeTimeRaster) > 0 {
@@ -2927,7 +3069,10 @@ func renderVolumeInline() {
 		return
 	}
 	opts := segy.RenderOptions{Width: w, Height: h, AGC: agc, ClipPercent: clipPercent, GainPercent: gainPercent, UseValueLimits: useLimits, MinValue: limitMin, MaxValue: limitMax, SampleStart: volumeSampleMin, SampleEnd: volumeSampleMax, DisplayMode: renderDisplayMode, KeepInvalid: true}
-	values, st, err := volumeF.RenderTraceIndicesValues(tr, opts)
+	f, axis := volumeF, activeVolumeSampleClock()
+	values, st, err := segy.RenderSectionSnapshotValues(tr, axis.SampleCount, opts, func(trace int64, first, last int) ([]float64, error) {
+		return f.ReadVolumeTraceWindow(axis, trace, first, last)
+	})
 	if err != nil {
 		setText(vc.status, err.Error())
 		return
@@ -2952,7 +3097,10 @@ func renderVolumeCrossline() {
 		return
 	}
 	opts := segy.RenderOptions{Width: w, Height: h, AGC: agc, ClipPercent: clipPercent, GainPercent: gainPercent, UseValueLimits: useLimits, MinValue: limitMin, MaxValue: limitMax, SampleStart: volumeSampleMin, SampleEnd: volumeSampleMax, DisplayMode: renderDisplayMode, KeepInvalid: true}
-	values, st, err := volumeF.RenderTraceIndicesValues(tr, opts)
+	f, axis := volumeF, activeVolumeSampleClock()
+	values, st, err := segy.RenderSectionSnapshotValues(tr, axis.SampleCount, opts, func(trace int64, first, last int) ([]float64, error) {
+		return f.ReadVolumeTraceWindow(axis, trace, first, last)
+	})
 	if err != nil {
 		setText(vc.status, err.Error())
 		return
@@ -3007,7 +3155,7 @@ func updateVolumeTimePanel() {
 		return
 	}
 	volumeTimeRaster, volumeTimeMask = raster, mask
-	tm := float64(volumeSample*volumeF.Info.SampleIntervalUS) / 1000.0
+	tm := volumeActiveTimeUS(float64(volumeSample)) / 1000
 	volumeTime = comparePanel{w: w, h: h, title: "Time Slice " + formatAdaptiveTimeMS(tm)}
 	remapVolumeSharedNormalization()
 }
@@ -3038,7 +3186,7 @@ func volumeSlicesStatusText() string {
 	if volumeCompareMode {
 		prefix = volumeActiveSideName() + " | "
 	}
-	text := fmt.Sprintf("%sSlices: IL %d | XL %d | Time %s", prefix, volumeIL, volumeXL, formatAdaptiveTimeMS(float64(volumeSample*volumeF.Info.SampleIntervalUS)/1000.0))
+	text := fmt.Sprintf("%sSlices: IL %d | XL %d | 绝对时间 %s", prefix, volumeIL, volumeXL, formatAdaptiveTimeMS(volumeActiveTimeUS(float64(volumeSample))/1000))
 	if volumeTimeMax > volumeTimeMin {
 		text += fmt.Sprintf(" | Shared %.5g .. %.5g", volumeTimeMin, volumeTimeMax)
 	}
@@ -3049,7 +3197,7 @@ func volumeCursorStatusText() string {
 	if !volumeCrossValid || volumeF == nil {
 		return ""
 	}
-	return fmt.Sprintf("Cursor: IL %.0f | XL %.0f | Time %s", volumeCrossIL, volumeCrossXL, formatAdaptiveTimeMS(volumeCrossSample*float64(volumeF.Info.SampleIntervalUS)/1000.0))
+	return fmt.Sprintf("Cursor: IL %.0f | XL %.0f | Time %s", volumeCrossIL, volumeCrossXL, formatAdaptiveTimeMS(volumeActiveTimeUS(volumeCrossSample)/1000))
 }
 
 func updateVolumeStatusLine(extra string) {
@@ -3076,7 +3224,7 @@ func updateVolumeControls() {
 	}
 	setText(vc.ilEdit, fmt.Sprintf("%d", volumeIL))
 	setText(vc.xlEdit, fmt.Sprintf("%d", volumeXL))
-	setText(vc.tEdit, formatAdaptiveTimeMS(float64(volumeSample*volumeF.Info.SampleIntervalUS)/1000.0))
+	setText(vc.tEdit, formatAdaptiveTimeMS(volumeActiveTimeUS(float64(volumeSample))/1000))
 	setVolumeFactorCombo(vc.axisIL, volumeAxisILFactor)
 	setVolumeFactorCombo(vc.axisXL, volumeAxisXLFactor)
 	setVolumeFactorCombo(vc.axisZ, volumeAxisZFactor)
@@ -3104,10 +3252,10 @@ func refreshVolumePaletteCurrent() {
 		return
 	}
 	if len(volumeInline.indices) > 0 {
-		volumeInline.bgra = volumePaletteBGRA(volumeInline.indices)
+		volumeInline.bgra = volumeMaskedPaletteBGRA(volumeInline.indices, volumeInlineValues)
 	}
 	if len(volumeCrossline.indices) > 0 {
-		volumeCrossline.bgra = volumePaletteBGRA(volumeCrossline.indices)
+		volumeCrossline.bgra = volumeMaskedPaletteBGRA(volumeCrossline.indices, volumeCrosslineValues)
 	}
 	if len(volumeTimeRaster) > 0 {
 		volumeTime.bgra = volumeRasterBGRA(volumeTimeRaster, volumeTimeMask, volumeTimeMin, volumeTimeMax)
@@ -3244,7 +3392,12 @@ func paintVolumePanel(hdc uintptr, r RECT, p comparePanel, panel int) {
 		drawVolumeFocusedIntersectionGuides(hdc, r, panel)
 	}
 
-	drawAxisText(hdc, p.title, int(r.Left), int(r.Top)-24, int(r.Right), int(r.Top)-4, DT_CENTER)
+	splitCut := volumeAttributeSplitActive() && volumeRenderRectOverride != nil
+	title := p.title
+	if splitCut {
+		title = volumeAttributeFlatSliceTitle(title)
+	}
+	drawAxisText(hdc, title, int(r.Left), int(r.Top)-24, int(r.Right), int(r.Top)-4, DT_CENTER)
 	if drawVolumeDisplaySlice(hdc, r, panel) {
 		return
 	}
@@ -3252,6 +3405,11 @@ func paintVolumePanel(hdc uintptr, r RECT, p comparePanel, panel int) {
 		return
 	}
 	b := volumeG.Bounds()
+	axisLeft := int(r.Left) - 60
+	if splitCut {
+		width, _ := rectWH(*volumeRenderRectOverride)
+		axisLeft = int(r.Left) - volumeAttributeFlatAxisGutter(width, displayDPI(volumeHwnd))
+	}
 	if panel == 0 {
 		drawAxisText(hdc, fmt.Sprintf("XL %d", b.CrosslineMin), int(r.Left), int(r.Bottom)+4, int(r.Left)+100, int(r.Bottom)+23, DT_LEFT)
 		drawAxisText(hdc, fmt.Sprintf("XL %d", b.CrosslineMax), int(r.Right)-110, int(r.Bottom)+4, int(r.Right), int(r.Bottom)+23, DT_RIGHT)
@@ -3261,14 +3419,17 @@ func paintVolumePanel(hdc uintptr, r RECT, p comparePanel, panel int) {
 	} else {
 		drawAxisText(hdc, fmt.Sprintf("XL %d", b.CrosslineMin), int(r.Left), int(r.Bottom)+4, int(r.Left)+100, int(r.Bottom)+23, DT_LEFT)
 		drawAxisText(hdc, fmt.Sprintf("XL %d", b.CrosslineMax), int(r.Right)-110, int(r.Bottom)+4, int(r.Right), int(r.Bottom)+23, DT_RIGHT)
-		drawAxisText(hdc, fmt.Sprintf("IL %d", b.InlineMin), int(r.Left)-55, int(r.Top)-7, int(r.Left)-4, int(r.Top)+14, DT_RIGHT)
-		drawAxisText(hdc, fmt.Sprintf("IL %d", b.InlineMax), int(r.Left)-55, int(r.Bottom)-14, int(r.Left)-4, int(r.Bottom)+7, DT_RIGHT)
+		if !splitCut {
+			axisLeft = int(r.Left) - 55
+		}
+		drawAxisText(hdc, fmt.Sprintf("IL %d", b.InlineMin), axisLeft, int(r.Top)-7, int(r.Left)-4, int(r.Top)+14, DT_RIGHT)
+		drawAxisText(hdc, fmt.Sprintf("IL %d", b.InlineMax), axisLeft, int(r.Bottom)-14, int(r.Left)-4, int(r.Bottom)+7, DT_RIGHT)
 		return
 	}
-	t0 := float64(volumeSampleMin*volumeF.Info.SampleIntervalUS) / 1000
-	t1 := float64(volumeSampleMax*volumeF.Info.SampleIntervalUS) / 1000
-	drawAxisText(hdc, formatAdaptiveTimeMS(t0), int(r.Left)-60, int(r.Top)-7, int(r.Left)-4, int(r.Top)+14, DT_RIGHT)
-	drawAxisText(hdc, formatAdaptiveTimeMS(t1), int(r.Left)-60, int(r.Bottom)-14, int(r.Left)-4, int(r.Bottom)+7, DT_RIGHT)
+	t0 := volumeActiveTimeUS(float64(volumeSampleMin)) / 1000
+	t1 := volumeActiveTimeUS(float64(volumeSampleMax)) / 1000
+	drawAxisText(hdc, formatAdaptiveTimeMS(t0), axisLeft, int(r.Top)-7, int(r.Left)-4, int(r.Top)+14, DT_RIGHT)
+	drawAxisText(hdc, formatAdaptiveTimeMS(t1), axisLeft, int(r.Bottom)-14, int(r.Left)-4, int(r.Bottom)+7, DT_RIGHT)
 }
 
 func drawVolumeFocusedIntersectionGuides(hdc uintptr, r RECT, panel int) {
@@ -3356,6 +3517,14 @@ func volumePixelAtWorld(panel int, il, xl, sample float64) (int, int, bool) {
 func volumeWorldAtPixel(panel, px, py int) (il, xl, sample float64, ok bool) {
 	if volumeG == nil {
 		return 0, 0, 0, false
+	}
+	if volumeAttributeSplitActive() && volumeRenderRectOverride == nil {
+		r, hit := volumeAttributeSceneAt(px, py)
+		if !hit {
+			return 0, 0, 0, false
+		}
+		volumeRenderRectOverride = &r
+		defer func() { volumeRenderRectOverride = nil }()
 	}
 	b := volumeG.Bounds()
 	if volumeFocusPanel >= 0 {
@@ -3581,7 +3750,7 @@ func dragVolumePlane(mx, my int, final bool) {
 				// The plane outline still moves continuously; the correct texture is
 				// loaded on mouse release, with the wait cursor if disk I/O is needed.
 				volumeTime.bgra = nil
-				updateVolumeStatusLine("Time Slice " + formatAdaptiveTimeMS(float64(sm*volumeF.Info.SampleIntervalUS)/1000.0) + "：松开鼠标加载未缓存切片")
+				updateVolumeStatusLine("Time Slice " + formatAdaptiveTimeMS(volumeActiveTimeUS(float64(sm))/1000) + "：松开鼠标加载未缓存切片")
 			}
 			updateVolumeControls()
 			updateVolumeStatusLine("Dragging: Time Slice")
@@ -3617,6 +3786,14 @@ func endVolumePlaneDrag(mx, my int) {
 }
 
 func volumePanelAtPoint(px, py int) int {
+	if volumeAttributeSplitActive() && volumeRenderRectOverride == nil {
+		r, hit := volumeAttributeSceneAt(px, py)
+		if !hit {
+			return -1
+		}
+		volumeRenderRectOverride = &r
+		defer func() { volumeRenderRectOverride = nil }()
+	}
 	if volumeFocusPanel >= 0 {
 		if comparePointInRect(px, py, volumeFocusRect()) {
 			return volumeFocusPanel
@@ -3661,7 +3838,7 @@ func updateVolumeCrosshair(mx, my int) {
 	}
 	volumeCrossIL, volumeCrossXL, volumeCrossSample = il, xl, sm
 	volumeCrossValid = true
-	if volumeF != nil {
+	if volumeF != nil && !volumeAttributeApplicable() {
 		updateVolumeStatusLine("单击切面可驱动另外两切面")
 	}
 }
@@ -3727,9 +3904,10 @@ func volumeResidualRenderKey() string {
 		return ""
 	}
 	a, b := volumeScenes[0], volumeScenes[1]
-	return fmt.Sprintf("%s|%s|%d|%d|%d|%d|%d|%.3f|%t|%.6g|%.6g|%d|%d|%.17g|%.17g",
-		a.path, b.path, a.il, a.xl, a.sample, a.sampleMin, a.sampleMax,
-		gainPercent, useLimits, limitMin, limitMax, renderDisplayMode, volumePaletteIndex, a.timeMin, a.timeMax)
+	r := clientRect(volumeHwnd)
+	return fmt.Sprintf("%p|%p|%d|%d|%d|%d|%d|%.3f|%t|%t|%.6g|%.6g|%d|%d|%.17g|%.17g|%d|%d",
+		a.f, b.f, a.il, a.xl, a.sample, a.sampleMin, a.sampleMax,
+		gainPercent, useLimits, agc, limitMin, limitMax, renderDisplayMode, volumePaletteIndex, a.timeMin, a.timeMax, r.Right, r.Bottom)
 }
 
 func ensureVolumeResidualPanels() {
@@ -3737,18 +3915,15 @@ func ensureVolumeResidualPanels() {
 		return
 	}
 	key := volumeResidualRenderKey()
-	if key != "" && key == volumeResidualKey && len(volumeResidualInline.bgra) > 0 && len(volumeResidualCrossline.bgra) > 0 && len(volumeResidualTime.bgra) > 0 {
+	if key != "" && key == volumeResidualKey {
 		return
 	}
+	volumeResidualKey = key
 	volumeResidualInline, volumeResidualCrossline, volumeResidualTime = comparePanel{}, comparePanel{}, comparePanel{}
 	volumeResidualNote = ""
 	a, b := volumeScenes[0], volumeScenes[1]
 	if a.f == nil || b.f == nil || a.g == nil || b.g == nil || a.c == nil || b.c == nil {
 		volumeResidualNote = "A/B geometry 未准备完成"
-		return
-	}
-	if a.f.Info.SampleIntervalUS != b.f.Info.SampleIntervalUS {
-		volumeResidualNote = fmt.Sprintf("A-B 需要相同采样率 (%d/%d us)", a.f.Info.SampleIntervalUS, b.f.Info.SampleIntervalUS)
 		return
 	}
 	rs := volumeCompareDisplayRects()
@@ -3763,59 +3938,40 @@ func ensureVolumeResidualPanels() {
 		SampleStart: a.sampleMin, SampleEnd: a.sampleMax, DisplayMode: renderDisplayMode, KeepInvalid: true}
 	var renderValues [3][]float64
 
-	// Inline residual at A's actual inline, matched by Crossline coordinate.
-	tA, cA, actualA, eA := a.g.LineTraceNumbers(0, a.il)
-	tB, cB, actualB, eB := b.g.LineTraceNumbers(0, a.il)
-	if eA == nil && eB == nil && actualA == actualB {
-		pA, pB, _ := pairLineTracesByCoord(tA, cA, tB, cB)
-		if len(pA) >= 2 {
-			opts.CaptureDisplayValues = func(v []float64) { renderValues[0] = v }
-			pix, st, err := segy.RenderTraceDifferencePairs(a.f, b.f, pA, pB, opts)
-			if err == nil {
-				volumeResidualInline = comparePanel{indices: pix, bgra: volumePaletteBGRA(pix), w: w, h: h, stats: st, title: fmt.Sprintf("A-B Inline %d", actualA)}
-			}
-		}
+	var err error
+	volumeResidualInline, renderValues[0], err = renderVolumeResidualLine(a, b, 0, a.il, opts)
+	if err != nil {
+		volumeResidualNote = err.Error()
+	}
+	volumeResidualCrossline, renderValues[1], err = renderVolumeResidualLine(a, b, 1, a.xl, opts)
+	if err != nil && volumeResidualNote == "" {
+		volumeResidualNote = err.Error()
 	}
 
-	// Crossline residual at A's actual crossline, matched by Inline coordinate.
-	tA, cA, actualA, eA = a.g.LineTraceNumbers(1, a.xl)
-	tB, cB, actualB, eB = b.g.LineTraceNumbers(1, a.xl)
-	if eA == nil && eB == nil && actualA == actualB {
-		pA, pB, _ := pairLineTracesByCoord(tA, cA, tB, cB)
-		if len(pA) >= 2 {
-			opts.CaptureDisplayValues = func(v []float64) { renderValues[1] = v }
-			pix, st, err := segy.RenderTraceDifferencePairs(a.f, b.f, pA, pB, opts)
-			if err == nil {
-				volumeResidualCrossline = comparePanel{indices: pix, bgra: volumePaletteBGRA(pix), w: w, h: h, stats: st, title: fmt.Sprintf("A-B Crossline %d", actualA)}
-			}
-		}
-	}
-
-	// Time-slice residual follows A's physical time and is rasterized on A's
-	// geometry bounds, so the residual plane has exactly the same spatial frame.
-	bSample := a.sample
-	if b.f.Info.SampleIntervalUS > 0 {
-		timeUS := float64(a.sample * a.f.Info.SampleIntervalUS)
-		bSample = clampInt(int(math.Round(timeUS/float64(b.f.Info.SampleIntervalUS))), b.sampleMin, b.sampleMax)
-	}
-	valsA, _, errA := a.c.GetSlice(a.sample)
-	valsB, _, errB := b.c.GetSlice(bSample)
-	if errA == nil && errB == nil && a.sample >= b.sampleMin && a.sample <= b.sampleMax {
-		ra, ma, ea := a.g.RasterizeTimeSliceDisplay(valsA, w, h, a.g.Bounds())
-		rb, mb, eb := b.g.RasterizeTimeSliceDisplay(valsB, w, h, a.g.Bounds())
-		if ea == nil && eb == nil {
-			rd, md := differenceRaster(ra, ma, rb, mb)
-			renderValues[2] = make([]float64, len(rd))
-			for i, v := range rd {
-				renderValues[2][i] = math.NaN()
-				if md[i] {
-					renderValues[2][i] = float64(v)
+	// Compute paired trace differences before projecting geometry. Subtracting
+	// independently rasterized positions can pair unrelated nearby bins.
+	vals, err := volumeResidualCache.timeSlice(a, b)
+	if err == nil {
+		var raster []float32
+		var mask []bool
+		raster, mask, err = a.g.RasterizeTimeSliceDisplay(vals, w, h, a.g.Bounds())
+		if err == nil {
+			values := make([]float64, len(raster))
+			covered := false
+			for i, v := range raster {
+				values[i] = math.NaN()
+				if mask[i] {
+					values[i], covered = float64(v), true
 				}
 			}
-			lo, hi := symmetricResidualRange(rd, md)
-			tm := float64(a.sample*a.f.Info.SampleIntervalUS) / 1000.0
-			volumeResidualTime = comparePanel{bgra: volumeRasterBGRA(rd, md, lo, hi), w: w, h: h, title: "A-B Time " + formatAdaptiveTimeMS(tm)}
+			if covered {
+				renderValues[2] = values
+				volumeResidualTime = comparePanel{w: w, h: h, title: "A-B Time " + formatAdaptiveTimeMS(volumeSceneTimeUS(a, float64(a.sample))/1000)}
+			}
 		}
+	}
+	if err != nil && volumeResidualNote == "" {
+		volumeResidualNote = err.Error()
 	}
 	lo, hi := a.timeMin, a.timeMax
 	if rangeValid := finiteFloat(lo) && finiteFloat(hi) && lo < hi && !agc; !rangeValid {
@@ -3842,15 +3998,14 @@ func ensureVolumeResidualPanels() {
 			p.stats.MapMin, p.stats.MapMax = mapping.Range.Min, mapping.Range.Max
 		}
 	}
-	if len(volumeResidualInline.bgra) == 0 || len(volumeResidualCrossline.bgra) == 0 || len(volumeResidualTime.bgra) == 0 {
-		volumeResidualNote = "部分残差不可用：请确认 A/B 几何、采样率和共同 IL/XL 范围"
+	if volumeResidualNote == "" && (len(volumeResidualInline.bgra) == 0 || len(volumeResidualCrossline.bgra) == 0 || len(volumeResidualTime.bgra) == 0) {
+		volumeResidualNote = "部分残差不可用：缺少唯一 IL/XL 配对、共同绝对时间或相同采样网格"
 	}
-	volumeResidualKey = key
 }
 
 func drawVolumeCompareStatic(hdc uintptr) {
 	if !volumeScenes[0].valid || !volumeScenes[1].valid {
-		drawVolumeCubeStatic(hdc)
+		drawVolumeViewport(hdc)
 		return
 	}
 	active := volumeActiveSide
@@ -3868,7 +4023,7 @@ func drawVolumeCompareStatic(hdc uintptr) {
 		}
 		r := rs[side]
 		volumeRenderRectOverride = &r
-		drawVolumeCubeStatic(hdc)
+		drawVolumeViewport(hdc)
 		volumeRenderRectOverride = nil
 
 		label := "A 左图"
@@ -3937,22 +4092,32 @@ func drawVolumeStatic(hdc uintptr) {
 	}
 	pSetBkMode.Call(hdc, TRANSPARENT)
 	pSetTextColor.Call(hdc, rgbRef(0, 0, 0))
+	if volumeAttributeSplitActive() {
+		drawVolumeAttributeSplit(hdc)
+		return
+	}
+	restoreAttributePanels := volumeAttributePaintSetup()
+	defer restoreAttributePanels()
 	if volumeFocusPanel >= 0 {
 		drawVolumeFocusedPanel(hdc)
 		return
 	}
+	if volume3D && volumeCompareMode {
+		drawVolumeCompareStatic(hdc)
+		return
+	}
+	drawVolumeViewport(hdc)
+}
+
+func drawVolumeViewport(hdc uintptr) {
 	if volume3D {
-		if volumeCompareMode {
-			drawVolumeCompareStatic(hdc)
-		} else {
-			drawVolumeCubeStatic(hdc)
-		}
+		drawVolumeCubeStatic(hdc)
 		return
 	}
 	prs := volumePanelRects()
-	paintVolumePanel(hdc, prs[0], volumeInline, 0)
-	paintVolumePanel(hdc, prs[1], volumeCrossline, 1)
-	paintVolumePanel(hdc, prs[2], volumeTime, 2)
+	for i, r := range prs {
+		paintVolumePanel(hdc, r, volumePanelData(i), i)
+	}
 }
 
 func ensureVolumeBase(hdc uintptr) bool {
@@ -3997,6 +4162,15 @@ func invalidateVolumeCrosshair(il, xl, sample float64) {
 	if volumeHwnd == 0 {
 		return
 	}
+	if volumeAttributeSplitActive() && volumeRenderRectOverride == nil {
+		w, h := clientSize(volumeHwnd)
+		for _, r := range volumeAttributeSplitRectsBelow(w, h, displayDPI(volumeHwnd), volumeAttributeStatusBottom()) {
+			volumeRenderRectOverride = &r
+			invalidateVolumeCrosshair(il, xl, sample)
+		}
+		volumeRenderRectOverride = nil
+		return
+	}
 	if volumeFocusPanel >= 0 {
 		r := volumeFocusRect()
 		pInvalidateRect.Call(volumeHwnd, uintptr(unsafe.Pointer(&r)), 0)
@@ -4026,9 +4200,18 @@ func paintVolumeTransient(hdc uintptr) {
 	if !volumeCrossValid {
 		return
 	}
+	if volumeAttributeSplitActive() && volumeRenderRectOverride == nil {
+		w, h := clientSize(volumeHwnd)
+		for _, r := range volumeAttributeSplitRectsBelow(w, h, displayDPI(volumeHwnd), volumeAttributeStatusBottom()) {
+			volumeRenderRectOverride = &r
+			paintVolumeTransient(hdc)
+		}
+		volumeRenderRectOverride = nil
+		return
+	}
 	// Strict CIGVis preset never overlays a cursor crosshair in 3-D: the three
 	// true slice intersections are the only persistent geometry lines.
-	if volume3D && volumeFocusPanel < 0 && volumeStyleMode == 0 {
+	if volume3D && volumeFocusPanel < 0 && volumeStyleMode == 0 && !volumeAttributeApplicable() {
 		return
 	}
 	pen, _, _ := pCreatePen.Call(PS_SOLID, 1, rgbRef(255, 190, 0))
@@ -4037,7 +4220,7 @@ func paintVolumeTransient(hdc uintptr) {
 		// 2-D full-view cursor overlays follow the selected 3-D style:
 		// Clean/CIGVis use no moving crosshair; Interpretation uses a compact
 		// local crosshair; Standard uses the full-span locator.
-		if volumeStyleMode == 3 || volumeStyleMode == 0 {
+		if (volumeStyleMode == 3 || volumeStyleMode == 0) && !volumeAttributeApplicable() {
 			pSelectObject.Call(hdc, old)
 			if pen != 0 {
 				pDeleteObject.Call(pen)
@@ -4081,7 +4264,7 @@ func paintVolumeTransient(hdc uintptr) {
 			drawLine(hdc, int(a.x), int(a.y), int(b0.x), int(b0.y))
 			drawLine(hdc, int(c.x), int(c.y), int(d.x), int(d.y))
 		}
-		if volumeMinimal {
+		if volumeMinimal && !volumeAttributeApplicable() {
 			panel := volumeActiveAxis
 			if volumeHoverAxis >= 0 {
 				panel = volumeHoverAxis
@@ -4259,6 +4442,10 @@ func volumeWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case WM_COMMAND:
 		switch int(wParam & 0xffff) {
+		case volumeAttributeControlID:
+			if (wParam>>16)&0xffff == 1 && volumeAttributeApplicable() { // CBN_SELCHANGE
+				volumeAttributeSetMode(displaySelection(volumeAttribute.control))
+			}
 		case IDVOL_ILPREV:
 			moveVolumeAxis(0, -1)
 		case IDVOL_ILNEXT:
@@ -4378,7 +4565,7 @@ func volumeWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case IDVOL_HELP:
 			message(volumeHwnd, "3D View 帮助", volumeShortcutHelpText(), MB_OK|MB_ICONINFORMATION)
 		case IDVOL_COMPARE:
-			startVolumeCompare()
+			showVolumeCompareMenu()
 		case IDVOL_MATCHLEFT:
 			matchVolumeRightToLeft()
 		case IDVOL_DIFF:
@@ -4394,6 +4581,7 @@ func volumeWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			if volumeShowDiff {
 				updateVolumeStatusLine("A/B/差 三维 QC | 差=A-B，位置与视角跟随左图")
 			} else {
+				volumeResidualCache = volumeDifferenceCache{}
 				updateVolumeStatusLine("A/B 3D 对比 | 左右视图独立")
 			}
 		case IDVOL_EXPORT:
@@ -4505,6 +4693,7 @@ func volumeWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		setVolumeDragCursor(-1)
 		oldValid, oi, ox, os := volumeCrossValid, volumeCrossIL, volumeCrossXL, volumeCrossSample
 		updateVolumeCrosshair(mx, my)
+		volumeAttributeMouse(mx, my, false, false)
 		if oldValid {
 			invalidateVolumeCrosshair(oi, ox, os)
 		}
@@ -4555,6 +4744,9 @@ func volumeWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case WM_LBUTTONDBLCLK:
 		mx, my := mousePoint(lParam)
 		if displaySurfaceClick(h, mx, my, false) {
+			return 0
+		}
+		if wParam&0x000c == 0 && volumeAttributeMouse(mx, my, true, true) {
 			return 0
 		}
 		if volumeCompareMode && volumeFocusPanel < 0 {
@@ -4625,6 +4817,9 @@ func volumeWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		if volumeCompareMode {
 			activateVolumeScene(volumeSceneSideAtPoint(mx, my))
 		}
+		if volumeAttributeApplicable() && (!volume3D || volumeFocusPanel >= 0) && wParam&0x000c == 0 {
+			return 0
+		}
 		if volumeInteractionMode == 0 {
 			shift := (wParam & 0x0004) != 0
 			ctrl := (wParam & 0x0008) != 0
@@ -4670,6 +4865,9 @@ func volumeWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			// A plain click only selects the plane. Repositioning the orthoslice
 			// intersection is intentionally reserved for Ctrl+double-click.
 			if volumeInteractionMode == 0 && !moved {
+				if volumeAttributeMouse(mx, my, true, false) {
+					return 0
+				}
 				if panel := volumePanelAtPoint(mx, my); panel >= 0 {
 					volumeActiveAxis = panel
 					volumeHoverAxis = -1
@@ -4678,17 +4876,26 @@ func volumeWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 			return 0
 		}
+		if wParam&0x000c == 0 && volumeAttributeMouse(mx, my, true, false) {
+			return 0
+		}
 	case WM_VOLUME_READY:
+		if wParam == 1 { // Stale preparation for this same native owner.
+			setVolumeBusy(-1)
+			phase1TraceVolumeDiscarded()
+			return 0
+		}
 		handleVolumeReady()
+		volumeAttributePositionOnReady()
+		return 0
+	case wmVolumeAttributeReady:
+		volumeAttributeFinish()
+		return 0
+	case wmVolumeAttributeSubsetReady:
+		volumeAttributeSubsetFinish()
 		return 0
 	case WM_VOLUME_INDEX_PROGRESS:
 		handleVolumeIndexProgress(int(wParam), int64(lParam))
-		return 0
-	case WM_VOLUME_EXPORT_DONE:
-		handleVolumeExportDone()
-		return 0
-	case WM_VOLUME_EXPORT_PROGRESS:
-		updateVolumeStatusLine(fmt.Sprintf("导出三维子体... %d%%", int(wParam)))
 		return 0
 	case WM_SIZE:
 		destroyVolumeBase()
@@ -4751,9 +4958,12 @@ func volumeWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 	case WM_DESTROY:
+		volumeAttributeReset()
+		cancelVolumeRangeExport()
 		displayCloseOwner(h)
 		revokeOleSegyDropTarget(h)
 		atomic.AddInt64(&volumeGen, 1)
+		resetVolumePrepareMailbox(0)
 		saveActiveVolumeScene()
 		seen := map[*segy.File]bool{}
 		for i := 0; i < 2; i++ {
@@ -4763,11 +4973,13 @@ func volumeWndProc(h uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 		}
 		volumeF, volumeG, volumeC = nil, nil, nil
+		volumeClock = segy.TraceSampleClock{}
 		volumeScenes = [2]volumeSceneState{}
 		volumeCompareMode = false
 		volumeShowDiff = false
 		volumeResidualInline, volumeResidualCrossline, volumeResidualTime = comparePanel{}, comparePanel{}, comparePanel{}
 		volumeResidualKey, volumeResidualNote = "", ""
+		volumeResidualCache = volumeDifferenceCache{}
 		volumeActiveSide = 0
 		destroyVolumeBase()
 		volumeHwnd = 0

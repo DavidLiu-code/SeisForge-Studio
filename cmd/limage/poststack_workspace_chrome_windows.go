@@ -74,6 +74,16 @@ func compareChromeStatusRects(width int, progress bool) compareStatusRects {
 	return out
 }
 
+func compareChromeAttributeStatusRects(width int) compareStatusRects {
+	r := compareChromeStatusRects(width, false)
+	span := r.status.Right - r.coordinates.Left
+	statusWidth := min(int32(225), max(int32(0), span-520))
+	split := r.status.Right - statusWidth
+	r.coordinates.Right = max(r.coordinates.Right, split-6)
+	r.status.Left = split
+	return r
+}
+
 type compareTickNotice struct{ role, text string }
 
 func compareNoticeText(entries []compareTickNotice) string {

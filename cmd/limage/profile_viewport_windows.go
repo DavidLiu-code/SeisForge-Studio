@@ -27,7 +27,82 @@ const (
 	profileSizeYEnd
 	profileSizeSpacing
 	profileSizePreview
+	profileSizeDensity
+	profileSizeDensitySlider
+	profileSizeTimeScale
+	profileSizeTimeSlider
+	profileSizeAmplitude
+	profileSizeAmplitudeSlider
 )
+
+const (
+	profileSizeFitChoice = iota
+	profileSizeFixedChoice
+	profileSizeSpanChoice
+	profileSizeEndpointsChoice
+)
+
+const profileSizeSliderMax = 300
+
+type profileSizingField struct {
+	edit, slider int
+	caption      string
+	min, max     float64
+}
+
+type profileSizeLegacyDraft struct {
+	x, y   [2]string
+	xu, yu int
+}
+
+var profileSizingFields = [...]profileSizingField{
+	{profileSizeDensity, profileSizeDensitySlider, "横向比例（道/cm）", 1, 1000},
+	{profileSizeTimeScale, profileSizeTimeSlider, "纵向比例（cm/s）", .2, 100},
+	{profileSizeAmplitude, profileSizeAmplitudeSlider, "振幅（%）", 10, 400},
+}
+
+func (f profileSizingField) position(v float64) int {
+	return int(math.Round(profileSizeSliderMax * math.Log(max(f.min, min(f.max, v))/f.min) / math.Log(f.max/f.min)))
+}
+
+func (f profileSizingField) value(position int) float64 {
+	value := f.min * math.Pow(f.max/f.min, float64(clampInt(position, 0, profileSizeSliderMax))/profileSizeSliderMax)
+	return math.Round(value*1000) / 1000
+}
+
+func profileSizeLegacyMode(choice int) d.SectionSizing {
+	if choice == profileSizeSpanChoice {
+		return d.SectionSpan
+	}
+	return d.SectionEndpoints
+}
+
+func profileLegacyDraftIndex(choice int) (int, bool) {
+	return choice - profileSizeSpanChoice, choice == profileSizeSpanChoice || choice == profileSizeEndpointsChoice
+}
+
+func profileStoreLegacySize(w *displayEditor, choice int) {
+	if i, ok := profileLegacyDraftIndex(choice); ok {
+		w.profileSizeLegacy[i] = profileSizeLegacyDraft{
+			x:  [2]string{getText(w.controls[profileSizeXStart]), getText(w.controls[profileSizeXEnd])},
+			y:  [2]string{getText(w.controls[profileSizeYStart]), getText(w.controls[profileSizeYEnd])},
+			xu: displaySelection(w.controls[profileSizeXUnit]), yu: displaySelection(w.controls[profileSizeYUnit]),
+		}
+	}
+}
+
+func profileRestoreLegacySize(w *displayEditor, choice int) {
+	i, ok := profileLegacyDraftIndex(choice)
+	if !ok {
+		return
+	}
+	d := w.profileSizeLegacy[i]
+	pSendMessageW.Call(w.controls[profileSizeXUnit], CB_SETCURSEL, uintptr(d.xu), 0)
+	pSendMessageW.Call(w.controls[profileSizeYUnit], CB_SETCURSEL, uintptr(d.yu), 0)
+	for j, id := range []int{profileSizeXStart, profileSizeXEnd, profileSizeYStart, profileSizeYEnd} {
+		setText(w.controls[id], [4]string{d.x[0], d.x[1], d.y[0], d.y[1]}[j])
+	}
+}
 
 type profileViewport struct {
 	owner                 uintptr
@@ -417,7 +492,7 @@ func profileCloseViewport(owner uintptr) {
 }
 
 func profileParseSize(w *displayEditor) (profileSizePlan, error) {
-	q := profileSizeDraft{mode: d.SectionSizing(displaySelection(w.controls[profileSizeMode])), xUnit: displaySelection(w.controls[profileSizeXUnit]), yUnit: displaySelection(w.controls[profileSizeYUnit])}
+	q := profileSizeDraft{mode: profileSizeLegacyMode(displaySelection(w.controls[profileSizeMode])), xUnit: displaySelection(w.controls[profileSizeXUnit]), yUnit: displaySelection(w.controls[profileSizeYUnit])}
 	var line *int32
 	v, err := profileNativeViewport(w.owner, nil)
 	if err != nil {
@@ -488,8 +563,19 @@ func profileMakeSizeControls(w *displayEditor) {
 		if f.combo {
 			kind, style = "COMBOBOX", CBS_DROPDOWNLIST|CBS_HASSTRINGS|WS_VSCROLL
 		}
-		w.controls[f.id] = createCtrl(w.body, kind, "", WS_CHILD|WS_TABSTOP|poststackToolbarClipSiblings|style, 0, 0, 1, 1, f.id)
+		// Standard Win32 control naming derives from the preceding sibling.
+		// Keep the label first so keyboard/UI Automation uses the right name.
 		w.labels[f.id] = createCtrl(w.body, "STATIC", f.label, WS_CHILD|poststackToolbarClipSiblings|0x4000, 0, 0, 1, 1, 0)
+		w.controls[f.id] = createCtrl(w.body, kind, "", WS_CHILD|WS_TABSTOP|poststackToolbarClipSiblings|style, 0, 0, 1, 1, f.id)
+	}
+	for _, f := range profileSizingFields {
+		w.labels[f.edit] = createCtrl(w.body, "STATIC", f.caption, WS_CHILD|poststackToolbarClipSiblings|0x4000, 0, 0, 1, 1, 0)
+		w.controls[f.edit] = createCtrl(w.body, "EDIT", "", WS_CHILD|WS_TABSTOP|poststackToolbarClipSiblings|WS_BORDER|ES_AUTOHSCROLL, 0, 0, 1, 1, f.edit)
+		slider := createCtrl(w.body, "msctls_trackbar32", "", WS_CHILD|WS_TABSTOP|poststackToolbarClipSiblings|0x0010, 0, 0, 1, 1, f.slider) // TBS_NOTICKS
+		w.controls[f.slider] = slider
+		pSendMessageW.Call(slider, TBM_SETRANGE, 1, profileSizeSliderMax<<16)
+		pSendMessageW.Call(slider, TBM_SETPAGESIZE, 0, 15)
+		pSendMessageW.Call(slider, TBM_SETLINESIZE, 0, 1)
 	}
 	for _, id := range []int{profileSizeSpacing, profileSizePreview} {
 		w.controls[id] = createCtrl(w.body, "STATIC", "", WS_CHILD|poststackToolbarClipSiblings, 0, 0, 1, 1, id)
@@ -497,48 +583,53 @@ func profileMakeSizeControls(w *displayEditor) {
 }
 
 func profileInitSizeControls(w *displayEditor, force bool) {
+	// Layout and mode switches can be frequent. Check the bound reader and
+	// direction first; resolving a new line plan is not needed to relayout
+	// unchanged controls. A re-open of the same path has a new reader.
+	file, mode := sf, -1
+	if w.owner == compareHwnd && compareHwnd != 0 {
+		mode = compareMode
+		if compareTD != nil && compareTD.fa != nil {
+			file = compareTD.fa
+		}
+	}
+	token := fmt.Sprintf("%p/%d", file, mode)
+	if !force && w.profileSizeToken == token {
+		return
+	}
 	v, err := profileNativeViewport(w.owner, nil)
 	if err != nil {
 		setText(w.controls[profileSizePreview], err.Error())
-		return
-	}
-	token := fmt.Sprintf("%s/%d", v.file.Info.Path, v.lineMode)
-	if !force && w.profileSizeToken == token {
 		return
 	}
 	w.profileSizeToken = token
 	loading := w.loading
 	w.loading = true
 	defer func() { w.loading = loading }()
-	displayEditorCombo(w.controls[profileSizeMode], []string{"按跨度（窗宽变化时保持范围）", "按起止（测线与绝对范围）", "固定比例（单位 / cm）"}, 1)
+	fixed, density, timeScale, amplitude := profileGetDisplaySizing(w.owner)
+	choice := profileSizeFitChoice
+	if fixed && !force {
+		choice = profileSizeFixedChoice
+	}
+	if force {
+		amplitude = 100
+	}
+	w.profileSizeChoice = choice
+	displayEditorCombo(w.controls[profileSizeMode], []string{"适应窗口", "固定比例", "按跨度", "按起止"}, choice)
+	for i, f := range profileSizingFields {
+		value := [3]float64{density, timeScale, amplitude}[i]
+		if !seismicFinite(value) || value <= 0 {
+			value = [3]float64{3, 16, 100}[i]
+		}
+		setText(w.controls[f.edit], profileSizeValueText(value))
+		profileSizeSetSlider(w, f, value)
+	}
 	displayEditorCombo(w.controls[profileSizeXUnit], []string{"m", "km", "道序（从 1 起）", "真实编号"}, 3)
 	displayEditorCombo(w.controls[profileSizeYUnit], []string{"ms", "s"}, 0)
 	setText(w.controls[profileSizeLine], strconv.FormatInt(int64(v.line), 10))
-	for _, e := range []struct {
-		id    int
-		value float64
-	}{{profileSizeXStart, v.x.View.Min}, {profileSizeXEnd, v.x.View.Max}, {profileSizeYStart, v.y.View.Min}, {profileSizeYEnd, v.y.View.Max}} {
-		setText(w.controls[e.id], displayNum(e.value))
-	}
-	if saved := profileFixedScales[w.owner]; saved != nil && saved.path == v.file.Info.Path && saved.mode == v.lineMode && !force {
-		pSendMessageW.Call(w.controls[profileSizeMode], CB_SETCURSEL, uintptr(d.SectionScale), 0)
-		for i, e := range []struct {
-			id, start, end, unit int
-			use                  bool
-			value                float64
-		}{{profileSizeXUnit, profileSizeXStart, profileSizeXEnd, saved.q.xUnit, saved.q.changeX, saved.q.x.Max}, {profileSizeYUnit, profileSizeYStart, profileSizeYEnd, saved.q.yUnit, saved.q.changeY, saved.q.y.Max}} {
-			unit := e.unit
-			if !e.use && i == 0 {
-				unit = 2
-			}
-			pSendMessageW.Call(w.controls[e.id], CB_SETCURSEL, uintptr(unit), 0)
-			setText(w.controls[e.start], "")
-			setText(w.controls[e.end], "")
-			if e.use {
-				setText(w.controls[e.end], displayNum(e.value))
-			}
-		}
-	}
+	w.profileSizeLegacy = [2]profileSizeLegacyDraft{{xu: 2}, {x: [2]string{profileSizeValueText(v.x.View.Min), profileSizeValueText(v.x.View.Max)},
+		y: [2]string{profileSizeValueText(v.y.View.Min), profileSizeValueText(v.y.View.Max)}, xu: 3}}
+	profileRestoreLegacySize(w, profileSizeEndpointsChoice)
 	displayEnable(w.controls[profileSizeLine], v.hasLine)
 }
 
@@ -546,7 +637,41 @@ func profileRefreshSizePreview(w *displayEditor) {
 	if !w.profileSize || w.loading {
 		return
 	}
+	choice := displaySelection(w.controls[profileSizeMode])
+	useFixed := choice == profileSizeFixedChoice
+	for i, field := range profileSizingFields {
+		enable := i == 2 || useFixed
+		displayEnable(w.controls[field.edit], enable)
+		displayEnable(w.controls[field.slider], enable)
+	}
+	if choice == profileSizeFitChoice || useFixed {
+		amp, ampErr := profileReadSizingField(w, profileSizingFields[2])
+		if ampErr != nil {
+			setText(w.controls[profileSizePreview], ampErr.Error())
+		} else if !useFixed {
+			setText(w.controls[profileSizePreview], fmt.Sprintf("适应窗口：剖面填满当前绘图区。显示振幅 %s%%；不改变数值数据。", profileSizeValueText(amp)))
+		} else {
+			density, e := profileReadSizingField(w, profileSizingFields[0])
+			if e == nil {
+				var timeScale float64
+				timeScale, e = profileReadSizingField(w, profileSizingFields[1])
+				if e == nil {
+					setText(w.controls[profileSizePreview], fmt.Sprintf("固定比例：%s 道/cm，%s cm/s。显示振幅 %s%%；不改变数值数据。", profileSizeValueText(density), profileSizeValueText(timeScale), profileSizeValueText(amp)))
+				}
+			}
+			ampErr = e
+			if e != nil {
+				setText(w.controls[profileSizePreview], e.Error())
+			}
+		}
+		displayEnable(w.controls[deApply], ampErr == nil)
+		displayEnable(w.controls[deOK], ampErr == nil)
+		return
+	}
 	plan, err := profileParseSize(w)
+	if err == nil {
+		_, err = profileReadSizingField(w, profileSizingFields[2])
+	}
 	text := ""
 	xUnit := displaySelection(w.controls[profileSizeXUnit])
 	if xUnit == 0 || xUnit == 1 {
@@ -572,9 +697,19 @@ func profileRefreshSizePreview(w *displayEditor) {
 	displayEnable(w.controls[deOK], err == nil)
 }
 
-func profileSizeLayout(w *displayEditor, fields func(...int), textRow func(int, int)) {
+func profileSizeLayout(w *displayEditor, fields func(...int), textRow func(int, int), meter func(profileSizingField)) {
 	w.preview, w.graph, w.gradient, w.rangeBar, w.nodeBand = RECT{}, RECT{}, RECT{}, RECT{}, RECT{}
-	mode := d.SectionSizing(displaySelection(w.controls[profileSizeMode]))
+	w.rangePreviewText = displayRangePreviewText{}
+	choice := displaySelection(w.controls[profileSizeMode])
+	if choice == profileSizeFitChoice || choice == profileSizeFixedChoice {
+		fields(profileSizeMode)
+		for _, field := range profileSizingFields {
+			meter(field)
+		}
+		textRow(profileSizePreview, 3)
+		return
+	}
+	mode := profileSizeLegacyMode(choice)
 	xUnit, yUnit := "m", "ms"
 	if n := displaySelection(w.controls[profileSizeXUnit]); n >= 0 && n <= 3 {
 		xUnit = []string{"m", "km", "道", "编号"}[n]
@@ -590,11 +725,7 @@ func profileSizeLayout(w *displayEditor, fields func(...int), textRow func(int, 
 		}{{profileSizeXStart, "横向起点 (" + xUnit + ")"}, {profileSizeXEnd, "横向止点 (" + xUnit + ")"}, {profileSizeYStart, "绝对时间起点 (" + yUnit + ")"}, {profileSizeYEnd, "绝对时间止点 (" + yUnit + ")"}} {
 			setText(w.labels[f.id], f.text)
 		}
-	case d.SectionSpan, d.SectionScale:
-		if mode == d.SectionScale {
-			xUnit += "/cm"
-			yUnit += "/cm"
-		}
+	case d.SectionSpan:
 		setText(w.labels[profileSizeXEnd], "横向大小 ("+xUnit+")")
 		setText(w.labels[profileSizeYEnd], "纵向大小 ("+yUnit+")")
 	}
@@ -606,12 +737,52 @@ func profileSizeLayout(w *displayEditor, fields func(...int), textRow func(int, 
 	} else {
 		fields(profileSizeXEnd, profileSizeYEnd)
 	}
+	meter(profileSizingFields[2])
 	textRow(profileSizeSpacing, 2)
 	textRow(profileSizePreview, 3)
 }
 
+func profileSizeValueText(value float64) string { return strconv.FormatFloat(value, 'g', -1, 64) }
+
+func profileReadSizingField(w *displayEditor, field profileSizingField) (float64, error) {
+	value, err := displayParseNumber(getText(w.controls[field.edit]), false)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s：请输入大于零的有限数值", field.caption)
+	}
+	if field.edit == profileSizeAmplitude && value > 10000 {
+		return 0, fmt.Errorf("振幅必须大于 0%%，且不能超过 10000%%")
+	}
+	return value, nil
+}
+
+func profileSizeSetSlider(w *displayEditor, field profileSizingField, v float64) {
+	pSendMessageW.Call(w.controls[field.slider], TBM_SETPOS, 1, uintptr(field.position(v)))
+}
+
+func profileSizeScroll(w *displayEditor, slider uintptr) bool {
+	if !w.profileSize || w.loading || slider == 0 {
+		return false
+	}
+	for i, field := range profileSizingFields {
+		if slider != w.controls[field.slider] {
+			continue
+		}
+		if i < 2 && displaySelection(w.controls[profileSizeMode]) != profileSizeFixedChoice {
+			return true
+		}
+		at, _, _ := pSendMessageW.Call(slider, WM_USER, 0, 0) // TBM_GETPOS
+		value := field.value(int(at))
+		w.loading = true
+		setText(w.controls[field.edit], profileSizeValueText(value))
+		w.loading = false
+		profileRefreshSizePreview(w)
+		return true
+	}
+	return false
+}
+
 func profileSizeCommand(w *displayEditor, id, code int) bool {
-	if id < profileSizeMode || id > profileSizePreview {
+	if id < profileSizeMode || id > profileSizeAmplitudeSlider {
 		return false
 	}
 	if !w.profileSize || w.loading {
@@ -619,16 +790,22 @@ func profileSizeCommand(w *displayEditor, id, code int) bool {
 	}
 	if id == profileSizeMode && code == 1 {
 		w.loading = true
-		mode := d.SectionSizing(displaySelection(w.controls[profileSizeMode]))
-		xu := displaySelection(w.controls[profileSizeXUnit])
-		if mode != d.SectionEndpoints && xu == 3 {
-			pSendMessageW.Call(w.controls[profileSizeXUnit], CB_SETCURSEL, 2, 0)
-		}
-		for _, n := range []int{profileSizeXStart, profileSizeXEnd, profileSizeYStart, profileSizeYEnd} {
-			setText(w.controls[n], "")
-		}
+		choice := displaySelection(w.controls[profileSizeMode])
+		profileStoreLegacySize(w, w.profileSizeChoice)
+		profileRestoreLegacySize(w, choice)
+		w.profileSizeChoice = choice
 		w.loading = false
 		displayLayoutEditor(w)
+	}
+	if code == 0x0300 { // EN_CHANGE; preserve full typed precision
+		for _, field := range profileSizingFields {
+			if field.edit == id {
+				if v, err := profileReadSizingField(w, field); err == nil {
+					profileSizeSetSlider(w, field, v)
+				}
+				break
+			}
+		}
 	}
 	if (id == profileSizeXUnit || id == profileSizeYUnit) && code == 1 {
 		w.loading = true
@@ -651,35 +828,54 @@ func profileSizeCommand(w *displayEditor, id, code int) bool {
 }
 
 func profileCommitSizeEditor(w *displayEditor, close bool) {
-	p, err := profileParseSize(w)
-	if err == nil {
-		err = profileApplySizePlan(p, true)
+	if w.profileSizeToken == "" {
+		displayLayoutEditor(w)
+		setText(w.status, "资料已更换；请重新确认当前剖面的显示大小。")
+		return
+	}
+	amp, err := profileReadSizingField(w, profileSizingFields[2])
+	choice := displaySelection(w.controls[profileSizeMode])
+	if err == nil && (choice == profileSizeFitChoice || choice == profileSizeFixedChoice) {
+		_, x, y, _ := profileGetDisplaySizing(w.owner)
+		if choice == profileSizeFixedChoice {
+			x, err = profileReadSizingField(w, profileSizingFields[0])
+			if err == nil {
+				y, err = profileReadSizingField(w, profileSizingFields[1])
+			}
+		}
+		if err == nil {
+			err = profileApplyDisplaySizing(w.owner, choice == profileSizeFixedChoice, x, y, amp)
+		}
+	} else if err == nil {
+		var p profileSizePlan
+		p, err = profileParseSize(w)
+		if err == nil {
+			err = profileApplySizePlan(p, true)
+		}
+		if err == nil {
+			profileClearFixedDisplaySizing(w.owner)
+			err = profileApplyDisplayAmplitude(w.owner, amp)
+		}
 	}
 	if err != nil {
 		setText(w.status, err.Error())
 		return
 	}
-	old := profileFixedScales[w.owner]
-	if old != nil && old.timer != nil {
-		old.timer.Stop()
-	}
-	config := profileSizeDraft{mode: d.SectionScale}
-	if old != nil && old.path == p.v.file.Info.Path && old.mode == p.v.lineMode {
-		config = old.q
-	}
-	if p.q.changeX {
-		config.changeX, config.xUnit, config.x = p.q.mode == d.SectionScale, p.q.xUnit, p.q.x
-	}
-	if p.q.changeY {
-		config.changeY, config.yUnit, config.y = p.q.mode == d.SectionScale, p.q.yUnit, p.q.y
-	}
-	if config.changeX || config.changeY {
-		profileFixedScales[w.owner] = &profileFixedScale{path: p.v.file.Info.Path, mode: p.v.lineMode, q: config}
-	} else {
-		delete(profileFixedScales, w.owner)
-	}
+	profileCloseViewport(w.owner) // stop any legacy template-specific resize timer
 	setText(w.status, "已应用显示大小。")
 	if close {
 		displayDestroyEditor(w)
 	}
+}
+
+func profileOpenSizeEditor(owner uintptr, key string) bool {
+	if !profileEditorSupports(&displayEditor{owner: owner}) {
+		return false
+	}
+	displayOpenEditor(owner, key, "", false)
+	if o := displayOwners[owner]; o != nil && o.editor != nil {
+		displayEditorCommand(o.editor, deProfileSize, 0)
+		return o.editor.profileSize
+	}
+	return false
 }
