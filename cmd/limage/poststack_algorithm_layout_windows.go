@@ -342,6 +342,28 @@ func algorithmWindowStyle(h uintptr) uintptr {
 
 func algorithmMoveBox(h uintptr, b algorithmBox) { algorithmShowBox(h, b, true) }
 
+func algorithmMoveParameterCombo(h uintptr, box algorithmBox) {
+	const cbGetItemHeight, cbSetItemHeight = 0x0154, 0x0153
+	listBox := box
+	listBox.h = 210 // Native position/size uses the expanded drop-down height.
+	algorithmMoveBox(h, listBox)
+	// Win32 chooses its own collapsed border height. Keep its list and font
+	// intact, adjusting just the selection field to match the other row inputs.
+	var rect RECT
+	if ok, _, _ := algorithmGetWindowRect.Call(h, uintptr(unsafe.Pointer(&rect))); ok == 0 {
+		return
+	}
+	selection, _, _ := pSendMessageW.Call(h, cbGetItemHeight, ^uintptr(0), 0)
+	item, _, _ := pSendMessageW.Call(h, cbGetItemHeight, 0, 0)
+	if selection == ^uintptr(0) || item == ^uintptr(0) {
+		return
+	}
+	height := int(selection) + algorithmPx(box.h) - int(rect.Bottom-rect.Top)
+	if height >= maxInt(1, int(item)) && height != int(selection) {
+		pSendMessageW.Call(h, cbSetItemHeight, ^uintptr(0), uintptr(height))
+	}
+}
+
 func refreshAlgorithmProgressVisibility() {
 	b := algorithmProgressBox
 	if cz.progress == 0 || cadzowHwnd == 0 || b.h <= 0 {
@@ -427,6 +449,12 @@ func layoutCadzowWindow(event string) {
 	shown := make([]bool, len(cz.parameters))
 	measure, doneMeasure := poststackToolbarFontMeasure(algorithmDialogFont)
 	defer doneMeasure()
+	unitLane := 0
+	for _, p := range cz.parameters {
+		if p.Unit != 0 {
+			unitLane = maxInt(unitLane, (measure(p.Descriptor.Unit)*96+dpi-1)/dpi+9)
+		}
+	}
 	for _, placement := range append(body.common, body.parameters...) {
 		p := &cz.parameters[placement.index]
 		shown[placement.index] = true
@@ -435,25 +463,16 @@ func layoutCadzowWindow(event string) {
 			place(p.Label, algorithmBox{b.x, b.y, b.w, 22}, true)
 			continue
 		}
-		unitW := 0
-		if p.Unit != 0 {
-			unitW = (measure(p.Descriptor.Unit)*96+dpi-1)/dpi + 9
-		}
-		labelW, valueW := algorithmParameterWidths(b.w-unitW, p.Descriptor.Type, p.Browse != 0, p.End != 0)
-		valueX := b.x + labelW + algorithmGap
-		valueH := algorithmControlHeight
+		row := layoutAlgorithmParameterField(b, unitLane, p.Unit != 0, p.Browse != 0, p.End != 0)
+		place(p.Label, row.label, true)
 		if p.Descriptor.Type == "enum" {
-			valueH = 210 // drop-down height; collapsed native control remains one row
+			algorithmMoveParameterCombo(p.Value, row.value)
+		} else {
+			place(p.Value, row.value, true)
 		}
-		place(p.Label, algorithmBox{b.x, b.y + 5, labelW, 21}, true)
-		place(p.Value, algorithmBox{valueX, b.y, valueW, valueH}, true)
-		place(p.End, algorithmBox{valueX + valueW + algorithmGap, b.y, valueW, algorithmControlHeight}, true)
-		place(p.Browse, algorithmBox{valueX + valueW + 5, b.y, 32, algorithmControlHeight}, true)
-		unitX := valueX + valueW + 6
-		if p.End != 0 {
-			unitX += valueW + algorithmGap
-		}
-		place(p.Unit, algorithmBox{unitX, b.y + 5, maxInt(1, unitW-6), 21}, unitW > 0)
+		place(p.End, row.end, row.end.w > 0)
+		place(p.Browse, row.browse, row.browse.w > 0)
+		place(p.Unit, row.unit, row.unit.w > 0)
 		place(p.Hint, algorithmBox{b.x, b.y + 29, b.w, b.h - 30}, !p.Compact)
 	}
 	for i, p := range cz.parameters {

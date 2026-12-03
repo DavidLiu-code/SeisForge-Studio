@@ -12,6 +12,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/DavidLiu-code/SeisForge-Studio/internal/algorithms/registry"
 	"github.com/DavidLiu-code/SeisForge-Studio/internal/poststack"
 	api "github.com/DavidLiu-code/SeisForge-Studio/pkg/algorithmapi"
 )
@@ -361,22 +362,110 @@ func TestAlgorithmTabsPagesReachWholeRowsAndKeepCommonGrid(t *testing.T) {
 	}
 }
 
-func TestAlgorithmNumericControlsRemainCompact(t *testing.T) {
-	for _, w := range []int{330, 390, 750, 1080} {
-		for _, kind := range []string{"integer", "number", "range", "file", "string"} {
-			label, input := algorithmParameterWidths(w, kind, kind == "file", kind == "range")
-			total := label + algorithmGap + input
-			if kind == "file" {
-				total += 37
+func TestAlgorithmParameterColumnsShareEdges(t *testing.T) {
+	for _, w := range []int{270, 325, 368, 658, 1080} {
+		for _, dpi := range []int{96, 120, 144, 192} {
+			px := func(n int) int { return n * dpi / 96 }
+			cell := algorithmBox{16, 29, w, algorithmCompactRow}
+			plain := layoutAlgorithmParameterField(cell, 27, false, false, false)
+			withUnit := layoutAlgorithmParameterField(cell, 27, true, false, false)
+			ranged := layoutAlgorithmParameterField(cell, 27, true, false, true)
+			file := layoutAlgorithmParameterField(cell, 27, false, true, false)
+			right := func(b algorithmBox) int { return px(b.x + b.w) }
+			for _, field := range []algorithmParameterBoxes{withUnit, ranged, file} {
+				if plain.value.x != field.value.x || plain.value.y != field.value.y || plain.value.h != field.value.h {
+					t.Fatalf("input shifted by field type or unit, width %d/%d DPI: %+v / %+v", w, dpi, plain, field)
+				}
 			}
-			if kind == "range" {
-				total += algorithmGap + input
+			if plain.value != withUnit.value || right(plain.value) != right(ranged.end) || right(plain.value) != right(file.browse) {
+				t.Fatalf("right edges differ at width %d/%d DPI: %+v %+v %+v %+v", w, dpi, plain, withUnit, ranged, file)
 			}
-			if total > w || input < 100 {
-				t.Fatalf("%s width %d: field %d label %d total %d", kind, w, input, label, total)
+			if withUnit.unit != ranged.unit || right(withUnit.unit) > px(cell.x+cell.w) ||
+				right(plain.value) >= px(withUnit.unit.x) || plain.value.w < 120 || plain.value.w > 360 {
+				t.Fatalf("bad field or unit lane at width %d/%d DPI: %+v", w, dpi, withUnit)
 			}
-			if (kind == "number" || kind == "integer") && input > 160 {
-				t.Fatalf("numeric input stretched: %d", input)
+		}
+	}
+}
+
+func TestAlgorithmParameterComboMatchesNativeEditHeight(t *testing.T) {
+	runtime.LockOSThread()
+	t.Cleanup(runtime.UnlockOSThread)
+	parent := makeSettingsTestWindow(t, "STATIC", 0)
+	combo := createCtrl(parent, "COMBOBOX", "", WS_CHILD|CBS_DROPDOWNLIST|CBS_HASSTRINGS|WS_VSCROLL, 0, 0, 80, 200, 1)
+	edit := createCtrl(parent, "EDIT", "162.5", WS_CHILD|WS_BORDER|ES_AUTOHSCROLL, 0, 0, 80, 24, 2)
+	if combo == 0 || edit == 0 {
+		t.Fatal("could not create parameter controls")
+	}
+	defer releaseAlgorithmDialogLayout()
+	for _, dpi := range []int{96, 120, 144} {
+		refreshAlgorithmFonts(dpi)
+		for _, control := range []uintptr{combo, edit} {
+			pSendMessageW.Call(control, WM_SETFONT, algorithmDialogFont, 0)
+		}
+		for _, width := range []int{155, 180, 155} {
+			b := algorithmBox{32, 20, width, algorithmControlHeight + (dpi-96)/8}
+			algorithmMoveBox(edit, b)
+			algorithmMoveParameterCombo(combo, b)
+			var c, e RECT
+			algorithmGetWindowRect.Call(combo, uintptr(unsafe.Pointer(&c)))
+			algorithmGetWindowRect.Call(edit, uintptr(unsafe.Pointer(&e)))
+			if c != e || c.Right <= c.Left || c.Bottom <= c.Top {
+				t.Fatalf("combo/edit border differs at font DPI %d width %d: combo=%+v edit=%+v", dpi, width, c, e)
+			}
+		}
+	}
+	pSendMessageW.Call(combo, WM_SETFONT, hFont, 0)
+	pSendMessageW.Call(edit, WM_SETFONT, hFont, 0)
+}
+
+func TestAlgorithmNativePanelOpensWithBuiltinFields(t *testing.T) {
+	runtime.LockOSThread()
+	t.Cleanup(runtime.UnlockOSThread)
+	if cadzowHwnd != 0 || cadzowCancel != nil {
+		t.Fatal("unexpected active algorithm dialog")
+	}
+	oldLast, oldDrafts := algorithmLastModule, algorithmDrafts
+	oldPlacement := algorithmNormalWindow
+	oldRoots, oldRegistry, oldTrust := poststackModuleRoots, poststackAlgorithms, poststackModuleTrust
+	defer func() {
+		algorithmLastModule, algorithmDrafts, algorithmNormalWindow = oldLast, oldDrafts, oldPlacement
+		poststackModuleRoots, poststackAlgorithms, poststackModuleTrust = oldRoots, oldRegistry, oldTrust
+	}()
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	algorithmLastModule, algorithmDrafts, algorithmNormalWindow = "", map[string]algorithmDialogDraft{}, RECT{}
+	poststackModuleRoots, poststackAlgorithms = nil, registry.New(APP_VERSION)
+	poststackModuleTrust = map[string]bool{}
+	const class = "SeisForgeAlgorithmButtonNativeTest"
+	hinst, _, _ := pGetModuleHandleW.Call(0)
+	testAlgorithmButtonClass.Do(func() {
+		registerClass(class, syscall.NewCallback(cadzowWndProc), COLOR_WINDOW+1, hinst, 0)
+	})
+	owner := makeSettingsTestWindow(t, "STATIC", 0)
+	window := makeSettingsTestWindow(t, class, owner)
+	defer pDestroyWindow.Call(window)
+	cadzowHwnd, cadzowOwner = window, owner
+	createCadzowUI()
+	placeAlgorithmWindowOnOpen()
+	pUpdateWindow.Call(window)
+	if cz.body == 0 || cz.moduleID != poststack.BandpassAlgorithmID {
+		t.Fatalf("missing native parameter panel or default module: body=%d module=%q", cz.body, cz.moduleID)
+	}
+	controls := map[string]RECT{}
+	for _, p := range cz.parameters {
+		if p.Value != 0 && algorithmWindowStyle(p.Value)&WS_VISIBLE != 0 {
+			var rect RECT
+			algorithmGetWindowRect.Call(p.Value, uintptr(unsafe.Pointer(&rect)))
+			controls[p.Descriptor.ID] = rect
+		}
+	}
+	for _, ids := range [][3]string{{poststack.FilterResponseParameter, poststack.BandpassLowParameter, poststack.FilterOrderParameter},
+		{poststack.FilterMethodParameter, poststack.BandpassHighParameter, poststack.FilterPhaseParameter}} {
+		first := controls[ids[0]]
+		for _, id := range ids[1:] {
+			next := controls[id]
+			if first.Right <= first.Left || next.Left != first.Left || next.Right != first.Right || next.Bottom-next.Top != first.Bottom-first.Top {
+				t.Fatalf("native column %q / %q not aligned: %+v / %+v (all %+v)", ids[0], id, first, next, controls)
 			}
 		}
 	}

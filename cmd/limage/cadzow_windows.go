@@ -28,28 +28,30 @@ import (
 )
 
 const (
-	IDCZ_ALGORITHM       = 5618
-	IDCZ_RESULTS         = 5620
-	IDCZ_EXPORT_RESULTS  = 5621
-	IDCZ_PREVIEW         = 5622
-	IDCZ_START           = 5611
-	IDCZ_CANCEL          = 5612
-	IDCZ_STATUS          = 5614
-	IDCZ_AUTODETECT      = 5623
-	IDCZ_ADDMODULE       = 5624
-	IDCZ_TIMEOUT         = 5625
-	IDCZ_MANAGE          = 5626
-	IDCZ_TABS            = 5627
-	IDCZ_PAGE_PREV       = 5628
-	IDCZ_PAGE_NEXT       = 5629
-	IDCZ_LOG             = 5630
-	IDCZ_FAILURE_LOG     = 5631
-	IDCZ_FILTER_RESPONSE = 5632
-	IDCZ_COPY_INPUT      = 5633
-	IDCZ_CLOSE           = 5634
-	IDCZ_PARAMETER       = 5700
-	WM_CADZOW_DONE       = WM_USER + 206
-	algorithmCommonTips  = 3 // leave input, status, and result tooltips unchanged
+	IDCZ_ALGORITHM             = 5618
+	IDCZ_RESULTS               = 5620
+	IDCZ_EXPORT_RESULTS        = 5621
+	IDCZ_PREVIEW               = 5622
+	IDCZ_START                 = 5611
+	IDCZ_CANCEL                = 5612
+	IDCZ_STATUS                = 5614
+	IDCZ_AUTODETECT            = 5623
+	IDCZ_ADDMODULE             = 5624
+	IDCZ_TIMEOUT               = 5625
+	IDCZ_MANAGE                = 5626
+	IDCZ_TABS                  = 5627
+	IDCZ_PAGE_PREV             = 5628
+	IDCZ_PAGE_NEXT             = 5629
+	IDCZ_LOG                   = 5630
+	IDCZ_FAILURE_LOG           = 5631
+	IDCZ_FILTER_RESPONSE       = 5632
+	IDCZ_COPY_INPUT            = 5633
+	IDCZ_CLOSE                 = 5634
+	IDCZ_PARAMETER             = 5700
+	WM_CADZOW_DONE             = WM_USER + 206
+	algorithmCommonTips        = 3 // input, status, and result tooltips
+	algorithmCommonFieldLimit  = 4
+	algorithmCompactFieldLimit = 6
 )
 
 type algorithmParameterControl struct {
@@ -84,7 +86,7 @@ type cadzowControls struct {
 	visibleTabs                                                        []algorithmTab
 	moduleID, moduleKey                                                string
 	tooltip                                                            uintptr
-	tips                                                               [algorithmCommonTips + 4]poststackToolbarPathTip
+	tips                                                               [algorithmCommonTips + algorithmCompactFieldLimit]poststackToolbarPathTip
 }
 
 type algorithmFieldDraft struct {
@@ -331,11 +333,11 @@ func markCommonAlgorithmParameters(rows []algorithmParameterControl) {
 			return rows[candidates[i]].Descriptor.UI.Order < rows[candidates[j]].Descriptor.UI.Order
 		})
 	}
-	limit := 4
+	limit := algorithmCommonFieldLimit
 	// The public temporal filter deliberately uses a compact three-row grid.
 	// Other modules keep the standard four-parameter common area.
 	if len(candidates) > 0 && rows[candidates[0]].Compact {
-		limit = 6
+		limit = algorithmCompactFieldLimit
 	}
 	for order, i := range candidates[:minInt(len(candidates), limit)] {
 		rows[i].Common, rows[i].CommonOrder = true, order
@@ -827,7 +829,7 @@ func algorithmInputSummary(path, direction string, traces, samples int, timeRang
 }
 
 func setAlgorithmTooltip(slot int, control uintptr, content string) {
-	if cadzowHwnd == 0 || control == 0 {
+	if cadzowHwnd == 0 || control == 0 || slot < 0 || slot >= len(cz.tips) {
 		return
 	}
 	restoreDPI := enterAlgorithmWindowDPIContext(cadzowHwnd)

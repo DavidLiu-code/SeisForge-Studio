@@ -50,21 +50,36 @@ func algorithmTabTitle(tab algorithmTab) string {
 	return ""
 }
 
-func algorithmParameterWidths(width int, kind string, browse, rangeEnd bool) (label, value int) {
-	label = minInt(235, maxInt(110, width/2))
+type algorithmParameterBoxes struct {
+	label, value, end, browse, unit algorithmBox
+}
+
+// Within a column, the label, input, and unit lanes have the same boundaries
+// regardless of control type or whether an individual field has a unit.
+func layoutAlgorithmParameterField(cell algorithmBox, unitLane int, hasUnit, browse, rangeEnd bool) algorithmParameterBoxes {
+	const suffixGap = 6
+	unitLane = minInt(unitLane, cell.w/4)
+	label := minInt(235, minInt(cell.w/2, maxInt(110, cell.w*3/8)))
+	limit := maxInt(192, minInt(360, cell.w-238))
+	field := maxInt(1, minInt(limit, cell.w-label-algorithmGap-unitLane))
+	start := cell.x + label + algorithmGap
+	row := algorithmParameterBoxes{
+		label: algorithmBox{cell.x, cell.y + 5, label, 21},
+		value: algorithmBox{start, cell.y, field, algorithmControlHeight},
+	}
 	if rangeEnd {
-		label = minInt(label, maxInt(110, width-2*100-2*algorithmGap))
+		row.value.w = maxInt(1, (field-algorithmGap)/2)
+		endX := start + row.value.w + algorithmGap
+		row.end = algorithmBox{endX, cell.y, maxInt(1, start+field-endX), algorithmControlHeight}
+	} else if browse {
+		const browseWidth, browseGap = 32, 5
+		row.value.w = maxInt(1, field-browseWidth-browseGap)
+		row.browse = algorithmBox{start + row.value.w + browseGap, cell.y, browseWidth, algorithmControlHeight}
 	}
-	value = maxInt(1, width-label-algorithmGap)
-	if browse {
-		value = maxInt(1, value-37)
+	if hasUnit && unitLane > suffixGap {
+		row.unit = algorithmBox{start + field + suffixGap, cell.y + 5, unitLane - suffixGap, 21}
 	}
-	if rangeEnd {
-		value = minInt(132, maxInt(1, (value-algorithmGap)/2))
-	} else if kind == "integer" || kind == "number" {
-		value = minInt(138, value)
-	}
-	return
+	return row
 }
 
 // A pinned file field takes a whole line and does not split the numeric grid.
